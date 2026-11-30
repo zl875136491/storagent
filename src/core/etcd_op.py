@@ -234,17 +234,21 @@ async def _handle_etcd_delete(key: str):
 
 
 class _BucketRepairs:
-  """One background consumer per backend, coalescing by application."""
+  """One background consumer per backend for MinIO reconciliation."""
 
   def __init__(self):
     self.pending: set[str] = set()
+    self.aliases_pending = False
     self.ready = asyncio.Event()
 
   def schedule(self, names):
     self.pending.update(names)
     if self.pending:
       self.ready.set()
-    metrics.set_gauge("sync_bucket_repair_queued", len(self.pending))
+
+  def refresh_aliases(self):
+    self.aliases_pending = True
+    self.ready.set()
 
   async def run(self):
     while True:
@@ -252,9 +256,11 @@ class _BucketRepairs:
       names = sorted(self.pending)
       self.pending.clear()
       self.ready.clear()
+      if self.aliases_pending:
+        self.aliases_pending = False
+        await sync_module.refresh_local_aliases()
       for index in range(0, len(names), 4):
         batch = names[index:index + 4]
-        metrics.set_gauge("sync_bucket_repair_queued", len(names) - index - len(batch) + len(self.pending))
         metrics.set_gauge("sync_bucket_repair_active", len(batch))
         try:
           await asyncio.gather(*(sync_module.repair_local_bucket(name) for name in batch))
@@ -296,6 +302,7 @@ async def watch_etcd_task(client: aetcd.Client | None = None):
             minimum_revision=projection.revision if projection is not None else 0,
           )
           applied(current)
+          repairs.refresh_aliases()
           watch = await client.watch_prefix(
             ETCD_PREFIX.encode(), start_revision=floor + 1,
           )
@@ -339,6 +346,8 @@ async def watch_etcd_task(client: aetcd.Client | None = None):
                 await _handle_etcd_delete(key)
               else:
                 await _handle_etcd_put(key, entry.value.decode("utf-8"))
+                if key == ETCD_PREFIX + sync_module.ETCD_KEY_SERVERS:
+                  repairs.refresh_aliases()
           metrics.set_gauge("etcd_watch_processing_since_seconds", 0)
       except asyncio.CancelledError:
         raise
@@ -407,6 +416,7 @@ async def reconcile_etcd_once() -> dict[str, str]:
   client = None
   lock = None
   acquired = False
+  projection = None
   batch: list[str] = []
   try:
     ttl = max(int(settings.SYNC_RECONCILE_LOCK_TTL_SECONDS or 180), 5)
@@ -454,6 +464,8 @@ async def reconcile_etcd_once() -> dict[str, str]:
         await asyncio.wait_for(client.close(), timeout=3)
       except Exception:
         pass
+  if projection is not None:
+    await sync_module.refresh_local_aliases()
   if batch:
     results = await asyncio.gather(*(sync_module.repair_local_bucket(name) for name in batch))
     await _record_reconcile_state({

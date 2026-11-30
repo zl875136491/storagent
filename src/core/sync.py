@@ -1414,6 +1414,14 @@ async def ensure_mc_aliases_from_mongo() -> int:
   return configured
 
 
+async def refresh_local_aliases() -> None:
+  try:
+    async with asyncio.timeout(8):
+      await ensure_mc_aliases_from_mongo()
+  except Exception as error:
+    logger.warning("MinIO 别名刷新未完成: {}", error)
+
+
 class ReplicationPolicyError(RuntimeError):
   def __init__(self, message: str, policy: dict | None = None):
     super().__init__(message)
@@ -1863,8 +1871,7 @@ async def publish_application(app) -> None:
   def mutator(data: dict) -> dict:
     current = data.get(name)
     if not isinstance(current, dict):
-      data[name] = entry
-      return data
+      raise ValueError("应用已从 Etcd 权威配置移除，无法发布状态")
 
     # Lifecycle writers may run from a delayed local projection. Preserve the
     # Etcd-owned identity and quota fields while publishing only authorization
