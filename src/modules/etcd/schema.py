@@ -48,6 +48,11 @@ class EtcdSyncStatus(BaseModel):
 
   watch_status: EtcdStatus = "unknown"
   watch_reconnects: int = 0
+  watch_applied_revision: int | None = None
+  watch_head_revision: int | None = None
+  watch_last_progress_at: datetime | None = None
+  watch_reasons: list[str] = Field(default_factory=list)
+  reconcile_status: EtcdStatus = "unknown"
   reconcile_runs: int = 0
   reconcile_failures: int = 0
   last_reconcile_success_at: datetime | None = None

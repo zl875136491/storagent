@@ -290,7 +290,6 @@ async def create_application(
       create_mutator,
     )
     refresh_from_application_entries(applications)
-    authoritative = applications[name]
   except CustomException:
     raise
   except Exception as error:
@@ -309,10 +308,7 @@ async def create_application(
     ) from error
 
   try:
-    app, _created = await sync_module.upsert_application_from_etcd(
-      name,
-      authoritative,
-    )
+    app, _created = await sync_module.project_application_from_head(name)
   except Exception as error:
     # The Etcd claim is already authoritative; periodic reconciliation will
     # repair this node without risking a second owner for the same bucket.
@@ -414,10 +410,7 @@ async def _project_authoritative_application(
   current: Application,
 ) -> Application:
   try:
-    projected, _created = await sync_module.upsert_application_from_etcd(
-      app_name,
-      authoritative,
-    )
+    projected, _created = await sync_module.project_application_from_head(app_name)
     return projected
   except Exception as error:
     logger.warning(f"应用本地投影延迟 app={app_name}: {error}")
@@ -1124,7 +1117,7 @@ async def update_application_quota(
               raise RuntimeError(f"{server_name}: {error}")
 
           upload_quota.raise_if_quota_lock_lost()
-          authoritative = await _write_authoritative_application_quota(
+          await _write_authoritative_application_quota(
             application_name,
             quota_bytes,
           )
@@ -1169,10 +1162,7 @@ async def update_application_quota(
           ) from error
 
         try:
-          projected, _created = await sync_module.upsert_application_from_etcd(
-            application_name,
-            authoritative,
-          )
+          projected, _created = await sync_module.project_application_from_head(application_name)
           application = projected
         except Exception as error:
           logger.warning(

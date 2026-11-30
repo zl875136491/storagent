@@ -71,12 +71,8 @@ async def lifespan(app: FastAPI):
   yield
   
   watch_job.cancel()
+  await asyncio.gather(watch_job, return_exceptions=True)
   await shutdown_background_operations()
-  if etcd_client is not None:
-    try:
-      await etcd_client.close()
-    except Exception:
-      pass
   try:
     await close_shared_etcd_client()
   except Exception:

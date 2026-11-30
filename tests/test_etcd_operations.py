@@ -154,7 +154,7 @@ async def test_status_reports_quorum_and_watch_state(monkeypatch):
   assert result.quorum is True
   assert result.configured_endpoint_count == 3
   assert result.reachable_endpoint_count == 3
-  assert result.sync.watch_status == "healthy"
+  assert result.sync.watch_status == "unknown"
 
 
 @pytest.mark.asyncio

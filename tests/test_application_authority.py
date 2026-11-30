@@ -117,7 +117,8 @@ def _patch_application_creation(monkeypatch, state):
   async def no_existing(_value):
     return None
 
-  async def project(app_name, entry):
+  async def project(app_name):
+    entry = _application_entries(state)[app_name]
     author = SimpleNamespace(
       username=entry["author_username"],
       name=entry["author_name"],
@@ -148,7 +149,7 @@ def _patch_application_creation(monkeypatch, state):
   )
   monkeypatch.setattr(
     public_service.sync_module,
-    "upsert_application_from_etcd",
+    "project_application_from_head",
     project,
   )
   monkeypatch.setattr(public_service, "_application_response", response)
@@ -472,7 +473,8 @@ def _patch_domain_writes(monkeypatch, state, app):
   async def read_app(_application_id):
     return app
 
-  async def project(_name, entry):
+  async def project(name):
+    entry = _application_entries(state)[name]
     app.domains = list(entry.get("domains") or [])
     return app, True
 
@@ -486,7 +488,7 @@ def _patch_domain_writes(monkeypatch, state, app):
   monkeypatch.setattr(public_service.public_crud, "read_application_by_id", read_app)
   monkeypatch.setattr(
     public_service.sync_module,
-    "upsert_application_from_etcd",
+    "project_application_from_head",
     project,
   )
   monkeypatch.setattr(public_service, "_application_response", response)

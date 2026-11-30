@@ -21,7 +21,7 @@ import aetcd
 from pymongo import ReturnDocument
 
 from src.configs.configs import DEFAULT_ETCD_ENDPOINTS, settings
-from src.core import metrics
+from src.core import etcd_op, metrics
 from src.modules.etcd import schema
 from src.utils.logger import logger
 from src.utils.helpers import utc_now
@@ -382,19 +382,49 @@ async def _check_endpoint(name: str, host: str, port: int) -> schema.EtcdEndpoin
         pass
 
 
-def _sync_status() -> schema.EtcdSyncStatus:
+async def _sync_status() -> schema.EtcdSyncStatus:
   data = metrics.snapshot()
   counters = data.get("counters", {})
   gauges = data.get("gauges", {})
   reconnects = int(counters.get("etcd_watch_reconnects_total", 0))
-  failures = int(counters.get("sync_reconcile_failures_total", 0))
-  success_timestamp = gauges.get("sync_last_success_timestamp_seconds")
-  failure_timestamp = gauges.get("sync_last_failure_timestamp_seconds")
+  progress = gauges.get("etcd_watch_last_progress_timestamp_seconds")
+  processing_since = gauges.get("etcd_watch_processing_since_seconds", 0)
+  watch_status: schema.EtcdStatus = "unknown"
+  reasons: list[str] = []
+  if processing_since and time.monotonic() - processing_since >= 15:
+    watch_status = "critical"
+    reasons.append("Etcd Watch 处理超时")
+  elif gauges.get("etcd_watch_projection_lag"):
+    watch_status = "warning"
+    reasons.append("Etcd 应用或密钥尚未投影到本地")
+  elif gauges.get("etcd_watch_connected") and progress and time.time() - progress < 30:
+    watch_status = "healthy"
+  elif progress or reconnects:
+    watch_status = "warning"
+    reasons.append("Etcd Watch 重连中或近期缺少同步进度")
+
+  reconcile = await etcd_op.read_reconcile_state()
+  success_timestamp = reconcile.get("success", gauges.get("sync_last_success_timestamp_seconds"))
+  failure_timestamp = reconcile.get("failure", gauges.get("sync_last_failure_timestamp_seconds"))
+  reconcile_status: schema.EtcdStatus = "unknown"
+  if reconcile.get("status") == "running" and time.time() - reconcile["started"] > 60:
+    reconcile_status = "critical"
+  elif reconcile.get("status") == "failed":
+    reconcile_status = "warning"
+  elif success_timestamp:
+    interval = max(float(settings.SYNC_RECONCILE_INTERVAL_SECONDS), 5)
+    reconcile_status = "warning" if time.time() - success_timestamp > 2 * interval else "healthy"
+
   return schema.EtcdSyncStatus(
-    watch_status="warning" if reconnects else "healthy",
+    watch_status=watch_status,
     watch_reconnects=reconnects,
-    reconcile_runs=int(counters.get("sync_reconcile_runs_total", 0)),
-    reconcile_failures=failures,
+    watch_applied_revision=int(gauges["etcd_watch_applied_revision"]) if "etcd_watch_applied_revision" in gauges else None,
+    watch_head_revision=int(gauges["etcd_watch_head_revision"]) if "etcd_watch_head_revision" in gauges else None,
+    watch_last_progress_at=datetime.fromtimestamp(progress, timezone.utc) if progress else None,
+    watch_reasons=reasons,
+    reconcile_status=reconcile_status,
+    reconcile_runs=int(reconcile.get("runs", counters.get("sync_reconcile_runs_total", 0))),
+    reconcile_failures=int(reconcile.get("failures", counters.get("sync_reconcile_failures_total", 0))),
     last_reconcile_success_at=datetime.fromtimestamp(success_timestamp, timezone.utc) if success_timestamp else None,
     last_reconcile_failure_at=datetime.fromtimestamp(failure_timestamp, timezone.utc) if failure_timestamp else None,
   )
@@ -447,10 +477,14 @@ async def get_status(*, force_refresh: bool = False) -> schema.EtcdClusterStatus
       if alert.message not in reasons:
         reasons.append(alert.message)
 
-    sync = _sync_status()
-    if sync.watch_status == "warning" and status == "healthy":
+    sync = await _sync_status()
+    if "critical" in (sync.watch_status, sync.reconcile_status):
+      status = "critical"
+    elif "warning" in (sync.watch_status, sync.reconcile_status) and status == "healthy":
       status = "warning"
-      reasons.append("Storagent Etcd Watch 曾发生重连")
+    reasons.extend(sync.watch_reasons)
+    if sync.reconcile_status in ("warning", "critical"):
+      reasons.append("Storagent Etcd 周期校准失败或逾期")
     versions = sorted({item.version for item in reachable if item.version})
     quota_bytes = _quota_backend_bytes()
     quota_used_ratio = max((item.quota_used_ratio for item in reachable), default=0.0)

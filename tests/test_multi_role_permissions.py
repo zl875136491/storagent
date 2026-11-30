@@ -455,7 +455,7 @@ async def test_application_notification_runs_after_etcd_claim_and_is_best_effort
     calls.append("claim")
     return applications
 
-  async def project(_name, _entry):
+  async def project(_name):
     calls.append("project")
     return app, True
 
@@ -467,7 +467,7 @@ async def test_application_notification_runs_after_etcd_claim_and_is_best_effort
     return _app
 
   monkeypatch.setattr("src.core.etcd_op.merge_update_etcd_key", merge)
-  monkeypatch.setattr(public_service.sync_module, "upsert_application_from_etcd", project)
+  monkeypatch.setattr(public_service.sync_module, "project_application_from_head", project)
   monkeypatch.setattr(public_service, "_notify_application_managers", notify)
   monkeypatch.setattr(public_service, "_application_response", application_response)
   monkeypatch.setattr("src.core.audit.audit", lambda *_args, **_kwargs: None)

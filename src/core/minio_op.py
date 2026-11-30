@@ -2,9 +2,9 @@ import json
 import asyncio
 import re
 import shlex
-import subprocess
 from time import monotonic, perf_counter
 from minio import Minio
+from urllib3 import PoolManager, Timeout
 from typing import Any, List
 
 from src.core.exception import CustomException, ErrorDesc
@@ -45,19 +45,39 @@ async def _refresh_mc_aliases_if_due(*, force: bool = False) -> bool:
   return True
 
 
+# Bound the legacy commands as well as the newer JSON runner. Legacy
+# commands include writes, so let callers verify ambiguous outcomes.
 async def _run_shell_command(cmd: str) -> tuple[bool, str, str]:
+  from src.configs.configs import settings
+
+  process = None
   try:
-    result = await asyncio.to_thread(
-      subprocess.run,
-      cmd,
-      shell=True,
-      check=False,
-      capture_output=True,
-      text=True,
+    process = await asyncio.create_subprocess_exec(
+      *shlex.split(cmd),
+      stdout=asyncio.subprocess.PIPE,
+      stderr=asyncio.subprocess.PIPE,
     )
+    stdout, stderr = await asyncio.wait_for(
+      process.communicate(),
+      timeout=max(float(settings.MINIO_OPERATION_TIMEOUT_SECONDS), 1.0),
+    )
+  except (TimeoutError, asyncio.CancelledError) as error:
+    if process is not None and process.returncode is None:
+      try:
+        process.kill()
+      except ProcessLookupError:
+        pass
+      await process.communicate()
+    if isinstance(error, asyncio.CancelledError):
+      raise
+    return False, "", "MinIO 命令超时，操作结果有待确认"
   except Exception as error:
     return False, "", str(error)
-  return result.returncode == 0, result.stdout, result.stderr
+  return (
+    process.returncode == 0,
+    stdout.decode("utf-8", errors="replace"),
+    stderr.decode("utf-8", errors="replace"),
+  )
 
 
 def _looks_like_missing_mc_alias(output: str) -> bool:
@@ -479,14 +499,37 @@ def test_minio_server(host: str, port: int, access_key: str, secret_key: str):
     raise CustomException(ErrorDesc.MINIO_ACCESS_FAILED, str(e))
 
 async def check_server_bucket_existed(server_name: str, bucket_name: str) -> bool:
-  """
-  检查存储桶是否存在
-  """
-  cmd = shlex.join(["mc", "ls", f"{server_name}/{bucket_name}", "--json"])
-  success, output = await _run_cmd(cmd)
-  if not success:
-    return False
-  return True
+  """Return false only when MinIO confirms that the bucket is absent."""
+  from src.configs.configs import settings
+  from src.modules.storage import crud as storage_crud
+
+  server = await storage_crud.read_minio_server_by_region_name(server_name)
+  if server is None:
+    raise CustomException(ErrorDesc.MINIO_ACCESS_FAILED, f"MinIO 站点不存在: {server_name}")
+
+  def probe() -> bool:
+    access_key, secret_key = storage_crud.plain_minio_credentials(server)
+    timeout = max(float(settings.MINIO_OPERATION_TIMEOUT_SECONDS), 1.0)
+    transport = PoolManager(timeout=Timeout(total=timeout / 2), retries=False)
+    try:
+      client = Minio(
+        endpoint=f"{server.host}:{server.minio_port}",
+        access_key=access_key,
+        secret_key=secret_key,
+        secure=False,
+        http_client=transport,
+      )
+      return client.bucket_exists(bucket_name)
+    finally:
+      transport.clear()
+
+  try:
+    return await asyncio.to_thread(probe)
+  except Exception as error:
+    raise CustomException(
+      ErrorDesc.MINIO_ACCESS_FAILED,
+      f"MinIO 桶探测失败 {server_name}/{bucket_name}: {error}",
+    ) from error
 
 async def create_bucket(server_name: str, bucket_name: str):
   """
@@ -615,7 +658,7 @@ async def set_site_alias(site_name, endpoint, admin_user, admin_password):
     False: 设置失败
     str: 设置结果
   """
-  alias_cmd = f"mc alias set {site_name} http://{endpoint} {admin_user} {admin_password}"
+  alias_cmd = shlex.join(["mc", "alias", "set", site_name, f"http://{endpoint}", admin_user, admin_password])
   success, _ = await _run_cmd(alias_cmd)
   if not success: return False, f"设置别名失败:{str(_)}"
   return True, "设置别名成功"
