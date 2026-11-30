@@ -304,38 +304,37 @@ async def _check_endpoint(name: str, host: str, port: int) -> schema.EtcdEndpoin
   client = None
   try:
     client = _make_client(host, port)
-    status = await asyncio.wait_for(client.status(), timeout=max(float(settings.ETCD_HEALTH_TIMEOUT_SECONDS), 0.5))
+    budget = max(float(settings.ETCD_HEALTH_TIMEOUT_SECONDS), 0.5)
+    status = await asyncio.wait_for(client.status(), timeout=budget)
     fields = _status_fields(status)
-    if not fields["revision"]:
-      try:
-        fields["revision"] = await _store_revision(client)
-      except Exception as error:
-        logger.warning(f"etcd revision 读取失败 {endpoint}: {error}")
     applied_index = _value(status, "raft_applied_index", "raftAppliedIndex", default=None)
-    members = []
-    async for member in client.members():
-      members.append(member)
-    endpoint_marker = f"{host}:{port}"
-    own_member = next(
-      (
-        member
-        for member in members
-        if any(endpoint_marker in str(url) for url in (_value(member, "client_urls", "clientUrls", default=[]) or []))
-      ),
-      None,
-    )
-    if own_member is not None:
-      fields["member_id"] = str(_value(own_member, "id", "member_id", "memberId", default="") or "")
     alarms = []
-    async for alarm in client.list_alarms():
-      alarm_name = _value(alarm, "alarm", "alarm_type", "alarmType", default=alarm)
-      alarms.append(str(alarm_name))
-    rss_bytes = await _read_process_rss_bytes(host)
+    rss_bytes = 0
+    reasons: list[str] = []
+    try:
+      # A member can answer Status without a quorum. Bound auxiliary
+      # reads so the HTTP response can still report local Watch health.
+      async with asyncio.timeout(max(budget - (time.perf_counter() - started), 0.05)):
+        if not fields["revision"]:
+          try:
+            fields["revision"] = await _store_revision(client)
+          except Exception as error:
+            logger.warning(f"etcd revision 读取失败 {endpoint}: {error}")
+        endpoint_marker = f"{host}:{port}"
+        async for member in client.members():
+          urls = _value(member, "client_urls", "clientUrls", default=[]) or []
+          if any(endpoint_marker in str(url) for url in urls):
+            fields["member_id"] = str(_value(member, "id", "member_id", "memberId", default="") or "")
+            break
+        async for alarm in client.list_alarms():
+          alarms.append(str(_value(alarm, "alarm", "alarm_type", "alarmType", default=alarm)))
+        rss_bytes = await _read_process_rss_bytes(host)
+    except TimeoutError:
+      reasons.append("Etcd 端点附加诊断超时")
     # aetcd 1.0.0rc3 does not expose applied index. Do not turn an
     # unavailable optional field into a false critical lag alarm.
     lag = max(fields["raft_index"] - _as_int(applied_index), 0) if applied_index is not None else 0
-    reasons: list[str] = []
-    result: schema.EtcdStatus = "healthy"
+    result: schema.EtcdStatus = "warning" if reasons else "healthy"
     if alarms:
       result = "critical"
       reasons.append("etcd 存在活动告警")
@@ -377,7 +376,7 @@ async def _check_endpoint(name: str, host: str, port: int) -> schema.EtcdEndpoin
   finally:
     if client is not None:
       try:
-        await client.close()
+        await asyncio.wait_for(client.close(), timeout=1)
       except Exception:
         pass
 
