@@ -1805,13 +1805,20 @@ async def ensure_local_buckets_for_app(app_name: str):
   if not local_server:
     return
   server_name = settings.REGION
+  applications = await etcd_op.pull_from_etcd_by_key(ETCD_KEY_APPLICATIONS)
+  entry = applications.get(app_name)
+  if not isinstance(entry, dict) or not entry.get("enabled"):
+    return
+  # A stalled site must not hold the cross-region application quota lock
+  # during the read-only presence probe.
+  exists = await minio_op.check_server_bucket_existed(server_name, app_name)
   async with quota.application_quota_lock(app_name) as client:
     applications = await etcd_op.pull_from_etcd_by_key(ETCD_KEY_APPLICATIONS, client=client)
     app = applications.get(app_name)
     if not isinstance(app, dict) or not app.get("enabled"):
       return
     quota_bytes = int(app.get("quota_bytes") or DEFAULT_APPLICATION_QUOTA_BYTES)
-    if not await minio_op.check_server_bucket_existed(server_name, app_name):
+    if not exists:
       success, error = await minio_op.create_bucket(server_name, app_name)
       if not success and not await minio_op.check_server_bucket_existed(server_name, app_name):
         raise RuntimeError(f"本地建桶失败 {app_name}: {error}")
@@ -1830,15 +1837,17 @@ async def ensure_local_buckets_for_app(app_name: str):
       raise RuntimeError(f"本地存储桶配额设置失败 {server_name}/{app_name}: {error}")
 
 
-async def repair_local_bucket(app_name: str) -> None:
+async def repair_local_bucket(app_name: str) -> bool:
   from src.core import metrics
 
   try:
     async with asyncio.timeout(min(45.0, max(settings.MINIO_OPERATION_TIMEOUT_SECONDS * 2, 5))):
       await ensure_local_buckets_for_app(app_name)
+    return True
   except Exception as error:
     metrics.incr("sync_bucket_repair_failures_total")
     logger.warning("本地桶校准失败，等待后续重试 {}: {}", app_name, error)
+    return False
 
 
 async def publish_application(app) -> None:

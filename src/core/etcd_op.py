@@ -244,6 +244,7 @@ class _BucketRepairs:
     self.pending.update(names)
     if self.pending:
       self.ready.set()
+    metrics.set_gauge("sync_bucket_repair_queued", len(self.pending))
 
   async def run(self):
     while True:
@@ -252,7 +253,13 @@ class _BucketRepairs:
       self.pending.clear()
       self.ready.clear()
       for index in range(0, len(names), 4):
-        await asyncio.gather(*(sync_module.repair_local_bucket(name) for name in names[index:index + 4]))
+        batch = names[index:index + 4]
+        metrics.set_gauge("sync_bucket_repair_queued", len(names) - index - len(batch) + len(self.pending))
+        metrics.set_gauge("sync_bucket_repair_active", len(batch))
+        try:
+          await asyncio.gather(*(sync_module.repair_local_bucket(name) for name in batch))
+        finally:
+          metrics.set_gauge("sync_bucket_repair_active", 0)
 
 
 async def watch_etcd_task(client: aetcd.Client | None = None):
@@ -447,7 +454,12 @@ async def reconcile_etcd_once() -> dict[str, str]:
         await asyncio.wait_for(client.close(), timeout=3)
       except Exception:
         pass
-  await asyncio.gather(*(sync_module.repair_local_bucket(name) for name in batch))
+  if batch:
+    results = await asyncio.gather(*(sync_module.repair_local_bucket(name) for name in batch))
+    await _record_reconcile_state({
+      "bucket_checked": time.time(),
+      "bucket_failures": sum(not success for success in results),
+    })
   return {"status": "succeeded"}
 
 

@@ -53,6 +53,9 @@ class EtcdSyncStatus(BaseModel):
   watch_last_progress_at: datetime | None = None
   watch_reasons: list[str] = Field(default_factory=list)
   reconcile_status: EtcdStatus = "unknown"
+  bucket_repairs_active: int = 0
+  bucket_repair_failures: int = 0
+  reconcile_bucket_failures: int = 0
   reconcile_runs: int = 0
   reconcile_failures: int = 0
   last_reconcile_success_at: datetime | None = None

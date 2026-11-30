@@ -2758,7 +2758,7 @@ async def test_ensure_local_bucket_backfills_application_quota(monkeypatch):
   async def quota_lock(_name):
     yield object()
 
-  async def read_authority(_name, *, client):
+  async def read_authority(_name, *, client=None):
     return {"test-app": {"enabled": True, "quota_bytes": 321}}
 
   async def ensure(server, bucket, quota, *, timeout):
