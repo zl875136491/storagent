@@ -1,7 +1,7 @@
 // Jenkinsfile (Declarative Pipeline)
 
 pipeline {
-    agent any
+    agent { label 'docker' }
 
     options {
         skipDefaultCheckout(true)
