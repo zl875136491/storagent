@@ -716,9 +716,9 @@ def _patch_quota_update_base(
     authoritative["quota_bytes"] = quota_bytes
     return dict(authoritative)
 
-  async def project(_app_name, entry):
-    app.enabled = bool(entry.get("enabled", False))
-    app.quota_bytes = int(entry["quota_bytes"])
+  async def project(_app_name):
+    app.enabled = bool(authoritative.get("enabled", False))
+    app.quota_bytes = int(authoritative["quota_bytes"])
     return app, False
 
   monkeypatch.setattr(public_service.sync_module, "application_replication_lock", lock)
@@ -738,7 +738,7 @@ def _patch_quota_update_base(
   )
   monkeypatch.setattr(
     public_service.sync_module,
-    "upsert_application_from_etcd",
+    "project_application_from_head",
     project,
   )
   return authoritative
@@ -2754,18 +2754,22 @@ async def test_ensure_local_bucket_backfills_application_quota(monkeypatch):
   async def versioning(_server, _bucket):
     return True, ""
 
-  async def read_app(_name):
-    return SimpleNamespace(quota_bytes=321)
+  @asynccontextmanager
+  async def quota_lock(_name):
+    yield object()
+
+  async def read_authority(_name, *, client=None):
+    return {"test-app": {"enabled": True, "quota_bytes": 321}}
 
   async def ensure(server, bucket, quota, *, timeout):
     calls.append((server, bucket, quota, timeout))
     return True, ""
 
-  from src.modules.public import crud as public_crud
   from src.modules.storage import crud as storage_crud
 
   monkeypatch.setattr(storage_crud, "read_minio_server_by_region_name", local_server)
-  monkeypatch.setattr(public_crud, "read_application_by_name", read_app)
+  monkeypatch.setattr(files_quota, "application_quota_lock", quota_lock)
+  monkeypatch.setattr(etcd_op, "pull_from_etcd_by_key", read_authority)
   monkeypatch.setattr(minio_op, "check_server_bucket_existed", existed)
   monkeypatch.setattr(minio_op, "enable_bucket_versioning", versioning)
   monkeypatch.setattr(minio_op, "ensure_bucket_hard_quota", ensure)

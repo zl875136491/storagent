@@ -11,6 +11,7 @@ from json import loads as json_loads
 from json import dumps as json_dumps
 from json import JSONDecodeError
 from src.core import sync as sync_module
+from src.core import metrics
 
 ETCD_PREFIX = "/storagent/"
 CAS_MAX_RETRIES = 8
@@ -20,6 +21,9 @@ _WATCH_IGNORED_PREFIXES = (
   f"{ETCD_PREFIX}capacity_planning",
   f"{ETCD_PREFIX}object_archive_policy",
 )
+_WATCH_CHECK_INTERVAL = 10.0
+_WATCH_OPERATION_TIMEOUT = 45.0
+_APPLICATION_KEYS = {sync_module.ETCD_KEY_APPLICATIONS, sync_module.ETCD_KEY_API_KEYS}
 
 _pool_lock: asyncio.Lock | None = None
 _pool_lock_loop: asyncio.AbstractEventLoop | None = None
@@ -199,14 +203,6 @@ async def _handle_etcd_put(key: str, value: str):
     await sync_module.sync_region_to_mongo(data)
   elif short_key == sync_module.ETCD_KEY_SERVERS:
     await sync_module.sync_servers_to_mongo(data)
-    await sync_module.setup_mc_aliases(data)
-  elif short_key == sync_module.ETCD_KEY_APPLICATIONS:
-    await sync_module.sync_applications_to_mongo(data)
-    for app_name, app_data in data.items():
-      if app_data.get("enabled"):
-        await sync_module.ensure_local_buckets_for_app(app_name)
-  elif short_key == sync_module.ETCD_KEY_API_KEYS:
-    await sync_module.sync_api_keys_to_mongo(data)
   elif short_key == sync_module.ETCD_KEY_REVOKED_TOKENS:
     await sync_module.sync_revoked_tokens_to_mongo(data)
   elif short_key == sync_module.ETCD_KEY_AI_CONFIG:
@@ -237,54 +233,144 @@ async def _handle_etcd_delete(key: str):
     logger.info(f"未处理的 Etcd DELETE: {short_key}")
 
 
-async def watch_etcd_task(client: aetcd.Client | None = None):
-  """
-  增量更新订阅：监听 Etcd 变更并同步到 MongoDB（断线自动重连）
-  """
-  backoff = 1.0
-  while True:
-    try:
-      if client is None:
-        client = await get_etcd_client(dedicated=True)
-      encoded_prefix = ETCD_PREFIX.encode()
-      logger.info(
-        "Etcd watch 已启动（roles / users / region / servers / applications / "
-        "api_keys / ai_config / topology_layout）"
-      )
-      async for event in await client.watch_prefix(encoded_prefix):
-        backoff = 1.0
-        key = event.kv.key.decode("utf-8")
-        if _is_runtime_etcd_key(key):
-          continue
-        value = event.kv.value.decode("utf-8") if event.kv.value else ""
-        kind = getattr(event, "kind", "PUT")
-        logger.info(f"Etcd 变更: {kind} {key}")
+class _BucketRepairs:
+  """One background consumer per backend for MinIO reconciliation."""
+
+  def __init__(self):
+    self.pending: set[str] = set()
+    self.aliases_pending = False
+    self.ready = asyncio.Event()
+
+  def schedule(self, names):
+    self.pending.update(names)
+    if self.pending:
+      self.ready.set()
+
+  def refresh_aliases(self):
+    self.aliases_pending = True
+    self.ready.set()
+
+  async def run(self):
+    while True:
+      await self.ready.wait()
+      names = sorted(self.pending)
+      self.pending.clear()
+      self.ready.clear()
+      if self.aliases_pending:
+        self.aliases_pending = False
+        await sync_module.refresh_local_aliases()
+      for index in range(0, len(names), 4):
+        batch = names[index:index + 4]
+        metrics.set_gauge("sync_bucket_repair_active", len(batch))
         try:
-          if kind == "DELETE":
-            await _handle_etcd_delete(key)
-          else:
-            await _handle_etcd_put(key, value)
-        except Exception as e:
-          logger.warning(f"Etcd 事件处理失败: {e}")
-    except asyncio.CancelledError:
-      logger.info("Etcd watch 已停止")
-      raise
-    except Exception as e:
-      logger.warning(f"Etcd watch 异常，{backoff:.0f}s 后重连: {e}")
-      from src.core import metrics as metrics_mod
-      metrics_mod.incr("etcd_watch_reconnects_total")
+          await asyncio.gather(*(sync_module.repair_local_bucket(name) for name in batch))
+        finally:
+          metrics.set_gauge("sync_bucket_repair_active", 0)
+
+
+async def watch_etcd_task(client: aetcd.Client | None = None):
+  """Project the current Etcd state and use the watch as change notification."""
+  backoff = 1.0
+  projection = None
+  repairs = _BucketRepairs()
+  repair_job = asyncio.create_task(repairs.run())
+
+  def applied(current):
+    nonlocal projection
+    previous = projection.enabled if projection is not None else {}
+    repairs.schedule(
+      name for name, quota_bytes in current.enabled.items()
+      if name not in previous or previous[name] != quota_bytes
+    )
+    projection = current
+    metrics.set_gauge("etcd_watch_applied_revision", current.revision)
+    metrics.set_gauge("etcd_watch_head_revision", current.revision)
+    metrics.set_gauge("etcd_watch_projection_lag", 0)
+    metrics.set_gauge("etcd_watch_last_progress_timestamp_seconds", time.time())
+
+  try:
+    while True:
+      event_task = None
+      try:
+        metrics.set_gauge("etcd_watch_processing_since_seconds", time.monotonic())
+        async with asyncio.timeout(_WATCH_OPERATION_TIMEOUT):
+          if client is None:
+            client = await get_etcd_client(dedicated=True)
+          floor, _, _ = await sync_module.read_application_projection(client, keys_only=True)
+          current = await sync_module.pull_all_and_sync(
+            client=client,
+            minimum_revision=projection.revision if projection is not None else 0,
+          )
+          applied(current)
+          repairs.refresh_aliases()
+          watch = await client.watch_prefix(
+            ETCD_PREFIX.encode(), start_revision=floor + 1,
+          )
+        metrics.set_gauge("etcd_watch_processing_since_seconds", 0)
+        metrics.set_gauge("etcd_watch_connected", 1)
+        backoff = 1.0
+        next_check = time.monotonic() + _WATCH_CHECK_INTERVAL
+        iterator = aiter(watch)
+        event_task = asyncio.create_task(anext(iterator))
+        while True:
+          remaining = max(0, next_check - time.monotonic())
+          done, _ = await asyncio.wait({event_task}, timeout=remaining)
+          if time.monotonic() >= next_check:
+            metrics.set_gauge("etcd_watch_processing_since_seconds", time.monotonic())
+            async with asyncio.timeout(_WATCH_OPERATION_TIMEOUT):
+              head, revisions, _ = await sync_module.read_application_projection(client, keys_only=True)
+              metrics.set_gauge("etcd_watch_head_revision", head)
+              if head < projection.revision or revisions != projection.key_revisions:
+                metrics.set_gauge("etcd_watch_projection_lag", 1)
+                applied(await sync_module.pull_application_projection(client, minimum_revision=projection.revision))
+            metrics.set_gauge("etcd_watch_last_progress_timestamp_seconds", time.time())
+            metrics.set_gauge("etcd_watch_processing_since_seconds", 0)
+            next_check = time.monotonic() + _WATCH_CHECK_INTERVAL
+          if not done:
+            continue
+          event = event_task.result()
+          event_task = asyncio.create_task(anext(iterator))
+          key = event.kv.key.decode("utf-8")
+          if _is_runtime_etcd_key(key):
+            continue
+          metrics.set_gauge("etcd_watch_processing_since_seconds", time.monotonic())
+          async with asyncio.timeout(_WATCH_OPERATION_TIMEOUT):
+            if key.removeprefix(ETCD_PREFIX) in _APPLICATION_KEYS:
+              if event.kv.mod_revision > projection.revision:
+                metrics.set_gauge("etcd_watch_projection_lag", 1)
+                applied(await sync_module.pull_application_projection(client, minimum_revision=projection.revision))
+            else:
+              entry = await client.get(event.kv.key)
+              kind = "PUT" if entry else "DELETE"
+              if kind == "DELETE":
+                await _handle_etcd_delete(key)
+              else:
+                await _handle_etcd_put(key, entry.value.decode("utf-8"))
+                if key == ETCD_PREFIX + sync_module.ETCD_KEY_SERVERS:
+                  repairs.refresh_aliases()
+          metrics.set_gauge("etcd_watch_processing_since_seconds", 0)
+      except asyncio.CancelledError:
+        raise
+      except Exception as error:
+        logger.warning("Etcd watch 异常，{}s 后重新读取控制面: {}", backoff, error)
+        metrics.incr("etcd_watch_reconnects_total")
+      finally:
+        metrics.set_gauge("etcd_watch_connected", 0)
+        metrics.set_gauge("etcd_watch_processing_since_seconds", 0)
+        if event_task is not None:
+          event_task.cancel()
+          await asyncio.gather(event_task, return_exceptions=True)
+        if client is not None:
+          try:
+            await asyncio.wait_for(client.close(), timeout=3)
+          except Exception as error:
+            logger.warning("Etcd watch 关闭失败: {}", error)
+          client = None
       await asyncio.sleep(backoff)
       backoff = min(backoff * 2, 30.0)
-      try:
-        if client is not None:
-          await client.close()
-      except Exception:
-        pass
-      client = None
-      try:
-        client = await get_etcd_client(dedicated=True)
-      except Exception as ce:
-        logger.warning(f"Etcd 客户端重建失败: {ce}")
+  finally:
+    repair_job.cancel()
+    await asyncio.gather(repair_job, return_exceptions=True)
 
 
 def _reconcile_lock_key() -> bytes:
@@ -292,49 +378,101 @@ def _reconcile_lock_key() -> bytes:
   return f"/storagent/locks/etcd-reconcile/{region}".encode()
 
 
+def _reconcile_state_collection():
+  from src.core.database import get_motor_client
+
+  mongo = get_motor_client()
+  return mongo[settings.MONGO_DB_NAME]["etcd_reconcile_state"] if mongo is not None else None
+
+
+async def read_reconcile_state() -> dict:
+  collection = _reconcile_state_collection()
+  if collection is None:
+    return {}
+  try:
+    async with asyncio.timeout(2):
+      return await collection.find_one({"_id": settings.REGION}) or {}
+  except Exception as error:
+    logger.warning("读取 Etcd 周期校准状态失败: {}", error)
+    return {}
+
+
+async def _record_reconcile_state(fields: dict, *, increment: str | None = None) -> None:
+  collection = _reconcile_state_collection()
+  if collection is None:
+    return
+  update = {"$set": fields}
+  if increment is not None:
+    update["$inc"] = {increment: 1}
+  try:
+    async with asyncio.timeout(2):
+      await collection.update_one({"_id": settings.REGION}, update, upsert=True)
+  except Exception as error:
+    logger.warning("记录 Etcd 周期校准状态失败: {}", error)
+
+
 async def reconcile_etcd_once() -> dict[str, str]:
   """Run one bounded Etcd-to-Mongo reconciliation pass."""
   client = None
   lock = None
   acquired = False
+  projection = None
+  batch: list[str] = []
   try:
+    ttl = max(int(settings.SYNC_RECONCILE_LOCK_TTL_SECONDS or 180), 5)
+    async with asyncio.timeout(5):
       client = await get_etcd_client()
-      lock = client.lock(
-        _reconcile_lock_key(),
-        ttl=max(int(getattr(settings, "SYNC_RECONCILE_LOCK_TTL_SECONDS", 180) or 180), 5),
-      )
+      lock = client.lock(_reconcile_lock_key(), ttl=ttl)
       acquired = await lock.acquire(timeout=0)
       if not acquired:
-        from src.core import metrics as metrics_mod
-        metrics_mod.incr("sync_reconcile_skipped_total")
+        metrics.incr("sync_reconcile_skipped_total")
         return {"status": "skipped", "reason": "already-running"}
+    async with asyncio.timeout(min(45, ttl - 2)):
+      await _record_reconcile_state({"started": time.time(), "status": "running"})
       if sync_module.is_sync_authority_region():
         await sync_module.publish_roles(client=client)
         await sync_module.publish_local_users(client=client)
         await sync_module.bootstrap_topology_layout(client=client)
         await sync_module.backfill_application_quotas(client=client)
-      await sync_module.pull_all_and_sync(client=client, user_lock_timeout=0)
-      from src.core import metrics as metrics_mod
-      metrics_mod.incr("sync_reconcile_runs_total")
-      metrics_mod.set_gauge("sync_last_success_timestamp_seconds", time.time())
-      return {"status": "succeeded"}
+      projection = await sync_module.pull_all_and_sync(client=client, user_lock_timeout=0)
+      if projection is not None and projection.enabled:
+        state = await read_reconcile_state()
+        cursor = str(state.get("bucket_cursor", ""))
+        names = sorted(projection.enabled)
+        batch = ([name for name in names if name > cursor] + [name for name in names if name <= cursor])[:4]
+        await _record_reconcile_state({"bucket_cursor": batch[-1]})
+      now = time.time()
+      metrics.incr("sync_reconcile_runs_total")
+      metrics.set_gauge("sync_last_success_timestamp_seconds", now)
+      await _record_reconcile_state({"success": now, "status": "succeeded"}, increment="runs")
   except Exception as e:
-      from src.core import metrics as metrics_mod
-      metrics_mod.incr("sync_reconcile_failures_total")
-      metrics_mod.set_gauge("sync_last_failure_timestamp_seconds", time.time())
-      logger.warning(f"Etcd 周期全量校准失败: {e}")
-      raise
+    now = time.time()
+    metrics.incr("sync_reconcile_failures_total")
+    metrics.set_gauge("sync_last_failure_timestamp_seconds", now)
+    if acquired:
+      await _record_reconcile_state({"failure": now, "status": "failed"}, increment="failures")
+    logger.warning(f"Etcd 周期全量校准失败: {e}")
+    raise
   finally:
     if acquired and lock is not None:
       try:
-        await lock.release()
+        await asyncio.wait_for(lock.release(), timeout=3)
       except Exception:
         pass
     if client is not None:
       try:
-        await client.close()
+        await asyncio.wait_for(client.close(), timeout=3)
       except Exception:
         pass
+  if projection is not None:
+    await sync_module.refresh_local_aliases()
+  if batch:
+    results = await asyncio.gather(*(sync_module.repair_local_bucket(name) for name in batch))
+    await _record_reconcile_state({
+      "bucket_checked": time.time(),
+      "bucket_failures": sum(not success for success in results),
+    })
+  return {"status": "succeeded"}
 
 
 async def reconcile_etcd_task():

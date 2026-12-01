@@ -73,7 +73,10 @@ async def test_prefix_stats_use_count_only_range(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_check_endpoint_stays_reachable_when_revision_read_fails(monkeypatch):
+@pytest.mark.parametrize("stall", [False, True])
+async def test_check_endpoint_stays_reachable_when_revision_read_fails(monkeypatch, stall):
+  from asyncio import Event
+
   class Status:
     version = "3.6.11"
     db_size = 1024
@@ -98,8 +101,11 @@ async def test_check_endpoint_stays_reachable_when_revision_read_fails(monkeypat
       return None
 
   async def boom(_client):
+    if stall:
+      await Event().wait()
     raise RuntimeError("Received message larger than max (6470000 vs. 4194304)")
 
+  monkeypatch.setattr(service.settings, "ETCD_HEALTH_TIMEOUT_SECONDS", 0.5)
   monkeypatch.setattr(service, "_make_client", lambda host, port: Client())
   monkeypatch.setattr(service, "_store_revision", boom)
   async def no_rss(_host):
@@ -107,7 +113,7 @@ async def test_check_endpoint_stays_reachable_when_revision_read_fails(monkeypat
   monkeypatch.setattr(service, "_read_process_rss_bytes", no_rss)
   result = await service._check_endpoint("etcd-2", "10.32.129.241", 2379)
   assert result.reachable is True
-  assert result.status == "healthy"
+  assert result.status == ("warning" if stall else "healthy")
   assert result.revision == 0
 
 
@@ -154,7 +160,7 @@ async def test_status_reports_quorum_and_watch_state(monkeypatch):
   assert result.quorum is True
   assert result.configured_endpoint_count == 3
   assert result.reachable_endpoint_count == 3
-  assert result.sync.watch_status == "healthy"
+  assert result.sync.watch_status == "unknown"
 
 
 @pytest.mark.asyncio

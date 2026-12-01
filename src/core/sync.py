@@ -11,6 +11,7 @@
 import asyncio
 import secrets
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
@@ -756,24 +757,6 @@ async def upsert_api_key_from_etcd(key: str, data: dict):
   if not app_name or not key:
     return None
 
-  app_obj = await public_crud.read_application_by_name(app_name)
-  if not app_obj:
-    app_obj, _ = await upsert_application_from_etcd(app_name, {
-      "shown_name": app_name,
-      "description": "",
-      "enabled": True,
-      "provisioning_status": "ready",
-      "author_username": data.get("author_username", SYNC_USER_PLACEHOLDER),
-    })
-  if not app_obj.enabled:
-    app_obj.enabled = True
-    app_obj.enabled_at = utc_now()
-    app_obj.provisioning_status = "ready"
-    app_obj.provisioning_error = ""
-    app_obj.provisioning_updated_at = utc_now()
-    await app_obj.save()
-
-  expired_at = datetime.fromisoformat(data["expired_at"]) if data.get("expired_at") else utc_now()
   deleted = data.get("deleted", False)
 
   existing = await public_crud.read_api_key_by_key_including_deleted(key)
@@ -794,45 +777,128 @@ async def upsert_api_key_from_etcd(key: str, data: dict):
   if deleted:
     return None
 
+  # Only the applications map can create or enable an application.
+  app_obj = await public_crud.read_application_by_name(app_name)
+  if not app_obj or not app_obj.enabled:
+    return None
+  expired_at = datetime.fromisoformat(data["expired_at"]) if data.get("expired_at") else utc_now()
   api_key_obj = await public_crud.create_api_key(app_obj, key, expired_at)
   logger.info(f"Etcd sync: 创建 API Key {key[:8]}... (app={app_name})")
   return api_key_obj
 
 
-async def sync_applications_to_mongo(applications_data: dict):
+async def sync_applications_to_mongo(applications_data: dict) -> None:
   from src.modules.public.model import Application
   from src.core.cors_origins import coerce_origin_list, refresh_from_application_entries
 
-  known: set[str] = set()
+  if any(not isinstance(entry, dict) for entry in applications_data.values()):
+    raise ValueError("Etcd applications 快照包含无效应用")
+
   for app_name, app_data in applications_data.items():
-    if not isinstance(app_data, dict):
-      continue
     app_data = dict(app_data)
     app_data["domains"] = coerce_origin_list(app_data.get("domains") or [])
-    known.add(app_name)
-    try:
-      await upsert_application_from_etcd(app_name, app_data)
-    except Exception as e:
-      logger.warning(f"同步 Application {app_name} 失败: {e}")
-  try:
-    for app_obj in await Application.find_all().to_list():
-      if app_obj.name not in known:
-        await app_obj.delete()
-        logger.info(f"Etcd sync: 移除已删除 Application {app_obj.name}")
-  except Exception as e:
-    logger.warning(f"收敛已删除 Application 失败: {e}")
+    await upsert_application_from_etcd(app_name, app_data)
+  for app_obj in await Application.find_all().to_list():
+    if app_obj.name not in applications_data:
+      await app_obj.delete()
+      logger.info(f"Etcd sync: 移除已删除 Application {app_obj.name}")
   refresh_from_application_entries(applications_data)
 
 
 async def sync_api_keys_to_mongo(api_keys_data: dict):
   for map_key, key_data in api_keys_data.items():
-    try:
-      plain_key = _resolve_api_key_plaintext(map_key, key_data)
-      if not plain_key:
-        continue
+    plain_key = _resolve_api_key_plaintext(map_key, key_data)
+    if plain_key:
       await upsert_api_key_from_etcd(plain_key, key_data)
-    except Exception as e:
-      logger.warning(f"同步 API Key 失败: {e}")
+
+
+@dataclass(frozen=True)
+class ApplicationProjection:
+  revision: int
+  key_revisions: dict[str, int]
+  enabled: dict[str, Any]
+
+
+@asynccontextmanager
+async def application_projection_lock(client=None):
+  """Serialize regional Mongo projection across API and Celery processes."""
+  from src.core import etcd_op
+
+  if client is None:
+    client = await etcd_op.get_etcd_client()
+  key = f"/storagent/locks/application-projection/{settings.REGION.lower()}".encode()
+  lock = client.lock(key, ttl=90)
+  async with asyncio.timeout(5):
+    if not await lock.acquire(timeout=4):
+      raise TimeoutError("应用元数据投影锁繁忙")
+  try:
+    async with asyncio.timeout(45):
+      yield client
+  finally:
+    try:
+      async with asyncio.timeout(3):
+        await lock.release()
+    except Exception as error:
+      logger.warning("应用元数据投影锁释放失败，等待租约到期: {}", error)
+
+
+async def project_application_from_head(app_name: str):
+  """Refresh one API request's local view under the same lock as snapshots."""
+  from src.core import etcd_op
+  from src.core.cors_origins import refresh_from_application_entries
+
+  async with application_projection_lock() as client:
+    applications = await etcd_op.pull_from_etcd_by_key(ETCD_KEY_APPLICATIONS, client=client)
+    entry = applications.get(app_name)
+    if not isinstance(entry, dict):
+      raise ValueError("应用已不在 Etcd 权威配置中")
+    result = await upsert_application_from_etcd(app_name, entry)
+    refresh_from_application_entries(applications)
+    return result
+
+
+async def read_application_projection(client, *, keys_only: bool = False):
+  # Both maps share a revision while avoiding runtime quota/lock keys.
+  response = await client.get_prefix(b"/storagent/a", keys_only=keys_only)
+  if response.more:
+    raise ValueError("Etcd 应用与密钥快照不完整")
+  keys = {ETCD_KEY_APPLICATIONS, ETCD_KEY_API_KEYS}
+  entries = {
+    kv.key.decode().removeprefix("/storagent/"): kv for kv in response.kvs
+  }
+  revisions = {name: entries[name].mod_revision for name in keys if name in entries}
+  return response.header.revision, revisions, entries
+
+
+async def pull_application_projection(client, *, minimum_revision: int = 0) -> ApplicationProjection:
+  from json import loads
+
+  async with application_projection_lock(client):
+    revision, revisions, entries = await read_application_projection(client)
+    if revision < minimum_revision:
+      raise RuntimeError("Etcd 应用快照版本低于已应用版本")
+
+    def read_map(name):
+      if name not in entries:
+        return None
+      data = loads(entries[name].value)
+      if not isinstance(data, dict) or any(not isinstance(entry, dict) for entry in data.values()):
+        raise ValueError(f"无效 Etcd 快照: {name}")
+      return data
+
+    apps = read_map(ETCD_KEY_APPLICATIONS)
+    keys = read_map(ETCD_KEY_API_KEYS)
+    # An absent whole key is ambiguous. Only an explicit empty map can
+    # remove the last application from the projection.
+    if apps is not None:
+      await sync_applications_to_mongo(apps)
+    if keys is not None:
+      await sync_api_keys_to_mongo(keys)
+    enabled = {
+      name: entry.get("quota_bytes") or DEFAULT_APPLICATION_QUOTA_BYTES
+      for name, entry in (apps or {}).items() if entry.get("enabled")
+    }
+    return ApplicationProjection(revision, revisions, enabled)
 
 
 async def _get_or_create_region_from_control_plane(
@@ -1348,6 +1414,14 @@ async def ensure_mc_aliases_from_mongo() -> int:
   return configured
 
 
+async def refresh_local_aliases() -> None:
+  try:
+    async with asyncio.timeout(8):
+      await ensure_mc_aliases_from_mongo()
+  except Exception as error:
+    logger.warning("MinIO 别名刷新未完成: {}", error)
+
+
 class ReplicationPolicyError(RuntimeError):
   def __init__(self, message: str, policy: dict | None = None):
     super().__init__(message)
@@ -1730,31 +1804,58 @@ async def reconcile_replication_policies_task(single_pass: bool = False):
 
 
 async def ensure_local_buckets_for_app(app_name: str):
+  from src.core import etcd_op
   from src.core import minio_op
+  from src.modules.files import quota
   from src.modules.storage import crud as storage_crud
 
   local_server = await storage_crud.read_minio_server_by_region_name(settings.REGION)
   if not local_server:
     return
   server_name = settings.REGION
-  existed = await minio_op.check_server_bucket_existed(server_name, app_name)
-  if not existed:
-    success, err = await minio_op.create_bucket(server_name, app_name)
-    if not success:
-      logger.warning(f"本地建桶失败 {app_name}: {err}")
+  applications = await etcd_op.pull_from_etcd_by_key(ETCD_KEY_APPLICATIONS)
+  entry = applications.get(app_name)
+  if not isinstance(entry, dict) or not entry.get("enabled"):
+    return
+  # A stalled site must not hold the cross-region application quota lock
+  # during the read-only presence probe.
+  exists = await minio_op.check_server_bucket_existed(server_name, app_name)
+  async with quota.application_quota_lock(app_name) as client:
+    applications = await etcd_op.pull_from_etcd_by_key(ETCD_KEY_APPLICATIONS, client=client)
+    app = applications.get(app_name)
+    if not isinstance(app, dict) or not app.get("enabled"):
       return
-  await minio_op.enable_bucket_versioning(server_name, app_name)
-  from src.modules.public import crud as public_crud
-  app = await public_crud.read_application_by_name(app_name)
-  quota_bytes = int(getattr(app, "quota_bytes", DEFAULT_APPLICATION_QUOTA_BYTES))
-  success, error = await minio_op.ensure_bucket_hard_quota(
-    server_name,
-    app_name,
-    quota_bytes,
-    timeout=settings.MINIO_OPERATION_TIMEOUT_SECONDS,
-  )
-  if not success:
-    logger.warning(f"本地存储桶配额设置失败 {server_name}/{app_name}: {error}")
+    quota_bytes = int(app.get("quota_bytes") or DEFAULT_APPLICATION_QUOTA_BYTES)
+    if not exists:
+      success, error = await minio_op.create_bucket(server_name, app_name)
+      if not success and not await minio_op.check_server_bucket_existed(server_name, app_name):
+        raise RuntimeError(f"本地建桶失败 {app_name}: {error}")
+    quota.raise_if_quota_lock_lost()
+    success, error = await minio_op.enable_bucket_versioning(server_name, app_name)
+    if not success:
+      raise RuntimeError(f"本地桶版本控制失败 {app_name}: {error}")
+    quota.raise_if_quota_lock_lost()
+    success, error = await minio_op.ensure_bucket_hard_quota(
+      server_name,
+      app_name,
+      quota_bytes,
+      timeout=settings.MINIO_OPERATION_TIMEOUT_SECONDS,
+    )
+    if not success:
+      raise RuntimeError(f"本地存储桶配额设置失败 {server_name}/{app_name}: {error}")
+
+
+async def repair_local_bucket(app_name: str) -> bool:
+  from src.core import metrics
+
+  try:
+    async with asyncio.timeout(min(45.0, max(settings.MINIO_OPERATION_TIMEOUT_SECONDS * 2, 5))):
+      await ensure_local_buckets_for_app(app_name)
+    return True
+  except Exception as error:
+    metrics.incr("sync_bucket_repair_failures_total")
+    logger.warning("本地桶校准失败，等待后续重试 {}: {}", app_name, error)
+    return False
 
 
 async def publish_application(app) -> None:
@@ -1770,8 +1871,7 @@ async def publish_application(app) -> None:
   def mutator(data: dict) -> dict:
     current = data.get(name)
     if not isinstance(current, dict):
-      data[name] = entry
-      return data
+      raise ValueError("应用已从 Etcd 权威配置移除，无法发布状态")
 
     # Lifecycle writers may run from a delayed local projection. Preserve the
     # Etcd-owned identity and quota fields while publishing only authorization
@@ -1948,7 +2048,7 @@ async def publish_server_entry(
   await etcd_op.merge_update_etcd_key(ETCD_KEY_SERVERS, mutator)
 
 
-async def pull_all_and_sync(client=None, *, user_lock_timeout: int = 0):
+async def pull_all_and_sync(client=None, *, user_lock_timeout: int = 0, minimum_revision: int = 0):
   from src.core import etcd_op
 
   own_client = client is None
@@ -1970,7 +2070,6 @@ async def pull_all_and_sync(client=None, *, user_lock_timeout: int = 0):
     servers_data = await etcd_op.pull_from_etcd_by_key(ETCD_KEY_SERVERS, client=client)
     if servers_data:
       await sync_servers_to_mongo(servers_data)
-      await setup_mc_aliases(servers_data)
 
     topology_layout = await etcd_op.pull_from_etcd_by_key(
       ETCD_KEY_TOPOLOGY_LAYOUT,
@@ -1979,16 +2078,7 @@ async def pull_all_and_sync(client=None, *, user_lock_timeout: int = 0):
     if topology_layout:
       await sync_topology_layout_to_mongo(topology_layout)
 
-    apps_data = await etcd_op.pull_from_etcd_by_key(ETCD_KEY_APPLICATIONS, client=client)
-    if apps_data:
-      await sync_applications_to_mongo(apps_data)
-      for app_name, app_data in apps_data.items():
-        if app_data.get("enabled"):
-          await ensure_local_buckets_for_app(app_name)
-
-    keys_data = await etcd_op.pull_from_etcd_by_key(ETCD_KEY_API_KEYS, client=client)
-    if keys_data:
-      await sync_api_keys_to_mongo(keys_data)
+    projection = await pull_application_projection(client, minimum_revision=minimum_revision)
 
     revoked_data = await etcd_op.pull_from_etcd_by_key(ETCD_KEY_REVOKED_TOKENS, client=client)
     if revoked_data:
@@ -1997,6 +2087,7 @@ async def pull_all_and_sync(client=None, *, user_lock_timeout: int = 0):
     ai_config = await etcd_op.pull_from_etcd_by_key(ETCD_KEY_AI_CONFIG, client=client)
     if ai_config:
       await sync_ai_config_to_mongo(ai_config)
+    return projection
   finally:
     if own_client:
       await client.close()

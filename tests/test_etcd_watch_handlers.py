@@ -113,5 +113,5 @@ async def test_server_watch_syncs_inventory_without_enabling_site_replication(mo
     json.dumps(payload),
   )
 
-  assert calls == [("sync", payload), ("aliases", payload)]
+  assert calls == [("sync", payload)]
   assert not hasattr(etcd_op.sync_module, "join_site_replication_for_new_servers")

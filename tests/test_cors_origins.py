@@ -57,7 +57,8 @@ def _patch_domain_crud(monkeypatch, *, app, applications, actor=None):
     mutator(applications)
     return applications
 
-  async def project(_name, entry):
+  async def project(_name):
+    entry = applications[_name]
     app.domains = list(entry.get("domains") or [])
     return app, True
 
@@ -70,7 +71,7 @@ def _patch_domain_crud(monkeypatch, *, app, applications, actor=None):
   monkeypatch.setattr(public_service.public_crud, "read_application_by_id", read_app)
   monkeypatch.setattr("src.core.etcd_op.pull_from_etcd_by_key", pull)
   monkeypatch.setattr("src.core.etcd_op.merge_update_etcd_key", merge)
-  monkeypatch.setattr(public_service.sync_module, "upsert_application_from_etcd", project)
+  monkeypatch.setattr(public_service.sync_module, "project_application_from_head", project)
   monkeypatch.setattr(public_service, "_application_response", response)
   monkeypatch.setattr("src.core.auth._is_superadmin", is_superadmin)
   monkeypatch.setattr("src.core.audit.audit", lambda *_args, **_kwargs: None)
