@@ -26,7 +26,10 @@ from src.virtual_storage.core.security import (
 )
 from src.virtual_storage.models.documents import ACTIVE_TENANT_STATES, KeyDelivery, Tenant, TenantAPIKey
 from src.virtual_storage.services.accounts import authenticate_management
-from src.virtual_storage.services.quota import allocate_tenant_quota
+from src.virtual_storage.services.quota import (
+  allocate_tenant_quota,
+  rollback_allocate_tenant_quota,
+)
 from src.virtual_storage.services.support import as_utc, new_id, stamp, tenant_key_secret, write_audit
 from src.virtual_storage.settings import get_settings
 
@@ -151,75 +154,101 @@ async def create_tenant(
   raw_key = supplied or tenant_key_secret()
   tenant_id = new_id("tn")
   key_id = new_id("key")
+  delivery_id = new_id("dlv")
   now = stamp()
+  allocated = False
+  tenant_inserted = False
+  key_inserted = False
+  delivery_inserted = False
   try:
     async with transaction() as session:
       again = await _find_delivery(account.account_id, subject, idempotency_key, session)
       if again:
         raw_key = ""
       else:
-        previous_rows = await Tenant.find(
-          Tenant.account_id == account.account_id,
-          Tenant.external_tenant_id == external_tenant_id,
-          session=session,
-        ).sort(-Tenant.generation).limit(1).to_list()
-        previous = previous_rows[0] if previous_rows else None
-        generation = (previous.generation if previous else 0) + 1
-        if previous and previous.state in ACTIVE_TENANT_STATES:
-          raise ConflictError("外部租户标识仍被未注销租户占用", "TENANT_ACTIVE")
-        await allocate_tenant_quota(
-          account_id=account.account_id,
-          tenant_id=tenant_id,
-          quota_bytes=quota_bytes,
-          quota_objects=quota_objects,
-          session=session,
-        )
-        tenant = Tenant(
-          tenant_id=tenant_id,
-          account_id=account.account_id,
-          external_tenant_id=external_tenant_id,
-          logical_name=logical_name,
-          generation=generation,
-          state="active",
-          quota_bytes_total=quota_bytes,
-          quota_objects_total=quota_objects,
-          created_at=now,
-          updated_at=now,
-        )
-        await tenant.insert(session=session)
-        await TenantAPIKey(
-          key_id=key_id,
-          tenant_id=tenant_id,
-          account_id=account.account_id,
-          purpose="tenant_data",
-          key_hash=hash_tenant_key(raw_key),
-          key_hint=hint(raw_key),
-          expires_at=now + timedelta(seconds=ttl),
-          created_at=now,
-        ).insert(session=session)
-        await KeyDelivery(
-          delivery_id=new_id("dlv"),
-          account_id=account.account_id,
-          tenant_id=tenant_id,
-          key_id=key_id,
-          subject_hash=subject,
-          idempotency_key=idempotency_key,
-          request_fingerprint=fingerprint,
-          encrypted_key=encrypt_delivery(raw_key),
-          window_starts_at=now,
-          window_ends_at=now + timedelta(seconds=settings.delivery_window_seconds),
-          created_at=now,
-        ).insert(session=session)
-        await write_audit(
-          account_id=account.account_id,
-          tenant_id=tenant_id,
-          actor_type="management",
-          actor_id=account.management_credential_hint,
-          action="tenant.create",
-          resource_id=tenant_id,
-          detail={"generation": generation, "key_id": key_id, "logical_name": logical_name},
-          session=session,
-        )
+        try:
+          previous_rows = await Tenant.find(
+            Tenant.account_id == account.account_id,
+            Tenant.external_tenant_id == external_tenant_id,
+            session=session,
+          ).sort(-Tenant.generation).limit(1).to_list()
+          previous = previous_rows[0] if previous_rows else None
+          generation = (previous.generation if previous else 0) + 1
+          if previous and previous.state in ACTIVE_TENANT_STATES:
+            raise ConflictError("外部租户标识仍被未注销租户占用", "TENANT_ACTIVE")
+          await allocate_tenant_quota(
+            account_id=account.account_id,
+            tenant_id=tenant_id,
+            quota_bytes=quota_bytes,
+            quota_objects=quota_objects,
+            session=session,
+          )
+          allocated = True
+          tenant = Tenant(
+            tenant_id=tenant_id,
+            account_id=account.account_id,
+            external_tenant_id=external_tenant_id,
+            logical_name=logical_name,
+            generation=generation,
+            state="active",
+            quota_bytes_total=quota_bytes,
+            quota_objects_total=quota_objects,
+            created_at=now,
+            updated_at=now,
+          )
+          await tenant.insert(session=session)
+          tenant_inserted = True
+          await TenantAPIKey(
+            key_id=key_id,
+            tenant_id=tenant_id,
+            account_id=account.account_id,
+            purpose="tenant_data",
+            key_hash=hash_tenant_key(raw_key),
+            key_hint=hint(raw_key),
+            expires_at=now + timedelta(seconds=ttl),
+            created_at=now,
+          ).insert(session=session)
+          key_inserted = True
+          await KeyDelivery(
+            delivery_id=delivery_id,
+            account_id=account.account_id,
+            tenant_id=tenant_id,
+            key_id=key_id,
+            subject_hash=subject,
+            idempotency_key=idempotency_key,
+            request_fingerprint=fingerprint,
+            encrypted_key=encrypt_delivery(raw_key),
+            window_starts_at=now,
+            window_ends_at=now + timedelta(seconds=settings.delivery_window_seconds),
+            created_at=now,
+          ).insert(session=session)
+          delivery_inserted = True
+          await write_audit(
+            account_id=account.account_id,
+            tenant_id=tenant_id,
+            actor_type="management",
+            actor_id=account.management_credential_hint,
+            action="tenant.create",
+            resource_id=tenant_id,
+            detail={"generation": generation, "key_id": key_id, "logical_name": logical_name},
+            session=session,
+          )
+        except Exception:
+          if session is None:
+            if delivery_inserted:
+              await KeyDelivery.get_motor_collection().delete_one({"delivery_id": delivery_id})
+            if key_inserted:
+              await TenantAPIKey.get_motor_collection().delete_one({"key_id": key_id})
+            if tenant_inserted:
+              await Tenant.get_motor_collection().delete_one({"tenant_id": tenant_id})
+            if allocated:
+              await rollback_allocate_tenant_quota(
+                account_id=account.account_id,
+                tenant_id=tenant_id,
+                quota_bytes=quota_bytes,
+                quota_objects=quota_objects,
+              )
+          raise
   except DuplicateKeyError as exc:
     existing = await _find_delivery(account.account_id, subject, idempotency_key)
     if existing:
@@ -304,36 +333,49 @@ async def issue_tenant_key(
     return await _replay(existing, fingerprint)
   raw_key = tenant_key_secret()
   key_id = new_id("key")
+  delivery_id = new_id("dlv")
   now = stamp()
   async with transaction() as session:
-    await TenantAPIKey(
-      key_id=key_id,
-      tenant_id=tenant_id,
-      account_id=account.account_id,
-      purpose="tenant_data",
-      key_hash=hash_tenant_key(raw_key),
-      key_hint=hint(raw_key),
-      expires_at=now + timedelta(seconds=ttl),
-      created_at=now,
-    ).insert(session=session)
-    await KeyDelivery(
-      delivery_id=new_id("dlv"),
-      account_id=account.account_id,
-      tenant_id=tenant_id,
-      key_id=key_id,
-      subject_hash=subject,
-      idempotency_key=idempotency_key,
-      request_fingerprint=fingerprint,
-      encrypted_key=encrypt_delivery(raw_key),
-      window_starts_at=now,
-      window_ends_at=now + timedelta(seconds=settings.delivery_window_seconds),
-      created_at=now,
-    ).insert(session=session)
-    await write_audit(
-      account_id=account.account_id, tenant_id=tenant_id, actor_type="management",
-      actor_id=account.management_credential_hint, action="tenant.key.issue",
-      resource_id=key_id, session=session,
-    )
+    key_inserted = False
+    delivery_inserted = False
+    try:
+      await TenantAPIKey(
+        key_id=key_id,
+        tenant_id=tenant_id,
+        account_id=account.account_id,
+        purpose="tenant_data",
+        key_hash=hash_tenant_key(raw_key),
+        key_hint=hint(raw_key),
+        expires_at=now + timedelta(seconds=ttl),
+        created_at=now,
+      ).insert(session=session)
+      key_inserted = True
+      await KeyDelivery(
+        delivery_id=delivery_id,
+        account_id=account.account_id,
+        tenant_id=tenant_id,
+        key_id=key_id,
+        subject_hash=subject,
+        idempotency_key=idempotency_key,
+        request_fingerprint=fingerprint,
+        encrypted_key=encrypt_delivery(raw_key),
+        window_starts_at=now,
+        window_ends_at=now + timedelta(seconds=settings.delivery_window_seconds),
+        created_at=now,
+      ).insert(session=session)
+      delivery_inserted = True
+      await write_audit(
+        account_id=account.account_id, tenant_id=tenant_id, actor_type="management",
+        actor_id=account.management_credential_hint, action="tenant.key.issue",
+        resource_id=key_id, session=session,
+      )
+    except Exception:
+      if session is None:
+        if delivery_inserted:
+          await KeyDelivery.get_motor_collection().delete_one({"delivery_id": delivery_id})
+        if key_inserted:
+          await TenantAPIKey.get_motor_collection().delete_one({"key_id": key_id})
+      raise
   delivery = await KeyDelivery.find_one(KeyDelivery.key_id == key_id)
   return await _replay(delivery, fingerprint)
 
@@ -433,6 +475,15 @@ async def adjust_quota(
       session=session,
     )
     if tenant_result.modified_count != 1:
+      if session is None:
+        await VirtualAccount.get_motor_collection().update_one(
+          {"account_id": account.account_id},
+          {"$inc": {
+            "quota_bytes_allocated": -delta_bytes,
+            "quota_objects_allocated": -delta_objects,
+            "revision": 1,
+          }, "$set": {"updated_at": stamp()}},
+        )
       raise PreconditionError("租户版本已变化")
   refreshed = await Tenant.find_one(Tenant.tenant_id == tenant_id)
   return tenant_view(refreshed)

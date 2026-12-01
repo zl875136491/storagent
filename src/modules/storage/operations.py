@@ -10,6 +10,7 @@ from typing import Any
 from pymongo import ReturnDocument
 
 from src.configs.configs import settings
+from src.configs.consts import is_virtual_storage_bucket
 from src.core import audit, metrics as metrics_mod, minio_op
 from src.core.exception import CustomException, ErrorDesc
 from src.modules.public import crud as public_crud
@@ -1006,6 +1007,8 @@ async def get_unmanaged_bucket_overview() -> dict[str, Any]:
       errors[server] = error
       continue
     for bucket_name in buckets:
+      if is_virtual_storage_bucket(bucket_name):
+        continue
       bucket_servers.setdefault(bucket_name, set()).add(server)
 
   dispositions = {
@@ -1184,6 +1187,11 @@ async def get_orphan_bucket_overview() -> dict[str, Any]:
 
 
 async def _require_unmanaged_bucket(bucket: str) -> dict[str, Any]:
+  if is_virtual_storage_bucket(bucket):
+    raise CustomException(
+      ErrorDesc.OPERATION_NOT_ALLOWED,
+      "虚拟存储共享池存储桶受系统保护，禁止作为未纳管存储桶处置",
+    )
   overview = await get_unmanaged_bucket_overview()
   item = next((row for row in overview["buckets"] if row["name"] == bucket), None)
   if item is None:

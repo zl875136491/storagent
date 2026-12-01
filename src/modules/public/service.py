@@ -19,6 +19,7 @@ from src.modules.public.model import Region
 from src.core import minio_op
 from src.modules.public import crud as public_crud
 from src.modules.storage import crud as storage_crud
+from src.configs.consts import is_virtual_storage_bucket
 from src.core.exception import CustomException, ErrorDesc
 from src.utils.helpers import (
   utc_now,
@@ -127,6 +128,11 @@ async def _validate_application_name(name: str) -> None:
     raise CustomException(
       ErrorDesc.INVALID_PARAMS,
       "应用别名与系统归档存储桶保留名称冲突",
+    )
+  if is_virtual_storage_bucket(name):
+    raise CustomException(
+      ErrorDesc.INVALID_PARAMS,
+      "应用别名与虚拟存储池保留名称冲突",
     )
 
 async def create_region(

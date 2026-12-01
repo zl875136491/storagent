@@ -99,7 +99,9 @@ def _upload_and_finish(client, tenant_id, api_key, object_key, payload: bytes):
 def test_ready_reports_transactions(client):
   response = client.get("/ready")
   assert response.status_code == 200
-  assert response.json()["transactions"] is True
+  body = response.json()
+  assert body["mode"] in {"replica_set", "standalone"}
+  assert body["transactions"] is (body["mode"] == "replica_set")
 
 
 def test_management_credential_and_rejection(client):

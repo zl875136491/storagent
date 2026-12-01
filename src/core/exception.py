@@ -385,6 +385,9 @@ class ExceptionHandlerMiddleware(BaseHTTPMiddleware):
       # 请求验证异常
       return await validation_exception_handler(request, exc)
     except Exception as exc:
+      from src.virtual_storage.core.exception import VirtualStorageError, to_http_exception
+      if isinstance(exc, VirtualStorageError):
+        return JSONResponse(status_code=exc.status_code, content=to_http_exception(exc).detail)
       # 所有其他异常（兜底）
       return await all_exception_handler(request, exc)
 

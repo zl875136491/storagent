@@ -3,13 +3,11 @@ from __future__ import annotations
 
 import json
 import os
-import ssl
-import urllib.error
-import urllib.request
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse, Response
+import httpx
 
 from src.configs.consts import ROLE_SUPERADMIN
 from src.modules.auth.crud import get_admin_role, read_user_by_username
@@ -21,12 +19,71 @@ router = APIRouter()
 
 
 def _config() -> tuple[str, str]:
-  base = os.getenv("VS_INTERNAL_BASE_URL", "https://127.0.0.1:8443").rstrip("/")
+  base = os.getenv("VS_INTERNAL_BASE_URL", "").strip().rstrip("/")
   token = os.getenv("VS_CONSOLE_TOKEN", "").strip()
+  if not token:
+    try:
+      from src.virtual_storage.settings import get_settings
+      token = get_settings().console_token
+    except Exception:
+      token = ""
   return base, token
 
 
-def _call(
+async def _dispatch_internal(
+  method: str,
+  path: str,
+  *,
+  headers: dict[str, str],
+  data: bytes | None = None,
+  timeout: float = 60.0,
+) -> tuple[int, bytes]:
+  base, token = _config()
+  if not token:
+    return 503, json.dumps({"error_code": "CONSOLE_BRIDGE_DISABLED", "message": "控制台桥接未配置"}).encode()
+  req_headers = {"X-Console-Token": token, **headers}
+
+  if base:
+    try:
+      async with httpx.AsyncClient(verify=False, timeout=timeout) as client:
+        upstream = await client.request(method, base + path, headers=req_headers, content=data)
+      return upstream.status_code, upstream.content
+    except httpx.HTTPError:
+      return 503, json.dumps({"error_code": "CONSOLE_BRIDGE_UNAVAILABLE", "message": "虚拟存储服务不可用"}).encode()
+
+  from src.virtual_storage.app import get_inprocess_vs_app, resolve_home_base_url
+  from src.virtual_storage.core.database import is_initialized
+  from src.virtual_storage.settings import get_settings
+
+  try:
+    vs_settings = get_settings()
+  except Exception:
+    return 503, json.dumps({"error_code": "CONSOLE_BRIDGE_DISABLED", "message": "虚拟存储配置未就绪"}).encode()
+
+  if vs_settings.region != vs_settings.home_region:
+    target_base = await resolve_home_base_url()
+    if not target_base:
+      return 503, json.dumps({"error_code": "CONSOLE_BRIDGE_UNAVAILABLE", "message": "虚拟存储归属节点不可达"}).encode()
+    try:
+      async with httpx.AsyncClient(verify=False, timeout=timeout) as client:
+        upstream = await client.request(method, target_base + path, headers=req_headers, content=data)
+      return upstream.status_code, upstream.content
+    except httpx.HTTPError:
+      return 503, json.dumps({"error_code": "CONSOLE_BRIDGE_UNAVAILABLE", "message": "虚拟存储服务不可用"}).encode()
+
+  if not is_initialized():
+    return 503, json.dumps({"error_code": "CONSOLE_BRIDGE_UNAVAILABLE", "message": "虚拟存储服务尚未初始化"}).encode()
+
+  async with httpx.AsyncClient(
+    transport=httpx.ASGITransport(app=get_inprocess_vs_app()),
+    base_url="http://virtual-storage.internal",
+    timeout=timeout,
+  ) as client:
+    upstream = await client.request(method, path, headers=req_headers, content=data)
+  return upstream.status_code, upstream.content
+
+
+async def _call(
   method: str,
   path: str,
   *,
@@ -36,11 +93,7 @@ def _call(
   reviewer: bool = False,
   extra_headers: dict | None = None,
 ) -> Response:
-  base, token = _config()
-  if not token:
-    return JSONResponse(status_code=503, content={"error_code": "CONSOLE_BRIDGE_DISABLED", "message": "控制台桥接未配置"})
   headers = {
-    "X-Console-Token": token,
     "X-Console-Admin": "1" if admin else "0",
     "X-Console-Reviewer": "1" if reviewer or admin else "0",
     "Content-Type": "application/json",
@@ -51,17 +104,7 @@ def _call(
     headers["X-Console-User-Id"] = str(user.id)
     headers["X-Console-Username"] = user.username
   data = None if body is None else json.dumps(body).encode()
-  request = urllib.request.Request(base + path, data=data, headers=headers, method=method)
-  context = ssl._create_unverified_context()
-  try:
-    with urllib.request.urlopen(request, context=context, timeout=60) as response:
-      payload = response.read()
-      status = response.status
-  except urllib.error.HTTPError as exc:
-    payload = exc.read()
-    status = exc.code
-  except urllib.error.URLError:
-    return JSONResponse(status_code=503, content={"error_code": "CONSOLE_BRIDGE_UNAVAILABLE", "message": "虚拟存储服务不可用"})
+  status, payload = await _dispatch_internal(method, path, headers=headers, data=data, timeout=60.0)
   return Response(content=payload, status_code=status, media_type="application/json")
 
 
@@ -88,18 +131,17 @@ async def user_is_admin(user: User) -> bool:
 
 
 async def virtual_account_labels() -> dict[str, str]:
-  base, token = _config()
-  if not token:
-    return {}
-  request = urllib.request.Request(
-    base + "/internal/console/application-links",
-    headers={"X-Console-Token": token},
-  )
-  context = ssl._create_unverified_context()
   try:
-    with urllib.request.urlopen(request, context=context, timeout=8) as response:
-      rows = json.loads(response.read().decode() or "[]")
-  except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError):
+    status, payload = await _dispatch_internal(
+      "GET",
+      "/internal/console/application-links",
+      headers={},
+      timeout=8.0,
+    )
+    if status != 200:
+      return {}
+    rows = json.loads(payload.decode() or "[]")
+  except Exception:
     return {}
   labels = {}
   for row in rows if isinstance(rows, list) else []:
@@ -111,53 +153,53 @@ async def virtual_account_labels() -> dict[str, str]:
 
 @router.get("/virtual-accounts")
 async def list_virtual_accounts(user: User = Depends(get_current_user)):
-  return _call("GET", "/internal/console/session", admin=await user_is_admin(user), user=user)
+  return await _call("GET", "/internal/console/session", admin=await user_is_admin(user), user=user)
 
 
 @router.get("/virtual-accounts/{account_id}/tenants")
 async def list_account_tenants(account_id: str, user: User = Depends(get_current_user)):
-  return _call("GET", f"/internal/console/accounts/{quote(account_id)}/tenants", admin=await user_is_admin(user), user=user)
+  return await _call("GET", f"/internal/console/accounts/{quote(account_id)}/tenants", admin=await user_is_admin(user), user=user)
 
 
 @router.post("/virtual-accounts/{account_id}/tenants")
 async def create_account_tenant(account_id: str, body: dict, user: User = Depends(get_current_user)):
-  return _call("POST", f"/internal/console/accounts/{quote(account_id)}/tenants", admin=await user_is_admin(user), user=user, body=body)
+  return await _call("POST", f"/internal/console/accounts/{quote(account_id)}/tenants", admin=await user_is_admin(user), user=user, body=body)
 
 
 @router.patch("/virtual-accounts/{account_id}/tenants/{tenant_id}")
 async def update_account_tenant(account_id: str, tenant_id: str, body: dict, user: User = Depends(get_current_user)):
   path = f"/internal/console/accounts/{quote(account_id)}/tenants/{quote(tenant_id)}"
-  return _call("PATCH", path, admin=await user_is_admin(user), user=user, body=body)
+  return await _call("PATCH", path, admin=await user_is_admin(user), user=user, body=body)
 
 
 @router.post("/virtual-accounts/{account_id}/tenants/{tenant_id}/{action}")
 async def act_on_tenant(account_id: str, tenant_id: str, action: str, user: User = Depends(get_current_user)):
   path = f"/internal/console/accounts/{quote(account_id)}/tenants/{quote(tenant_id)}/{quote(action)}"
-  return _call("POST", path, admin=await user_is_admin(user), user=user, body={})
+  return await _call("POST", path, admin=await user_is_admin(user), user=user, body={})
 
 
 @router.get("/virtual-accounts/{account_id}/tenants/{tenant_id}/api-keys")
 async def list_keys(account_id: str, tenant_id: str, user: User = Depends(get_current_user)):
   path = f"/internal/console/accounts/{quote(account_id)}/tenants/{quote(tenant_id)}/api-keys"
-  return _call("GET", path, admin=await user_is_admin(user), user=user)
+  return await _call("GET", path, admin=await user_is_admin(user), user=user)
 
 
 @router.post("/virtual-accounts/{account_id}/tenants/{tenant_id}/api-keys")
 async def issue_key(account_id: str, tenant_id: str, body: dict, user: User = Depends(get_current_user)):
   path = f"/internal/console/accounts/{quote(account_id)}/tenants/{quote(tenant_id)}/api-keys"
-  return _call("POST", path, admin=await user_is_admin(user), user=user, body=body)
+  return await _call("POST", path, admin=await user_is_admin(user), user=user, body=body)
 
 
 @router.delete("/virtual-accounts/{account_id}/tenants/{tenant_id}/api-keys/{key_id}")
 async def revoke_key(account_id: str, tenant_id: str, key_id: str, user: User = Depends(get_current_user)):
   path = f"/internal/console/accounts/{quote(account_id)}/tenants/{quote(tenant_id)}/api-keys/{quote(key_id)}"
-  return _call("DELETE", path, admin=await user_is_admin(user), user=user)
+  return await _call("DELETE", path, admin=await user_is_admin(user), user=user)
 
 
 @router.get("/virtual-accounts/{account_id}/operations/{operation_id}")
 async def read_operation(account_id: str, operation_id: str, user: User = Depends(get_current_user)):
   path = f"/internal/console/accounts/{quote(account_id)}/operations/{quote(operation_id)}"
-  return _call("GET", path, admin=await user_is_admin(user), user=user)
+  return await _call("GET", path, admin=await user_is_admin(user), user=user)
 
 
 @router.post("/virtual-accounts/grants")
@@ -167,7 +209,7 @@ async def create_grant(body: dict, user: User = Depends(get_current_user)):
   target = await read_user_by_username(str(body.get("username") or "").strip())
   if target is None:
     return JSONResponse(status_code=404, content={"error_code": "USER_NOT_FOUND", "message": "用户不存在"})
-  return _call("POST", "/internal/console/grants", admin=True, user=user, body={
+  return await _call("POST", "/internal/console/grants", admin=True, user=user, body={
     "user_id": str(target.id),
     "username": target.username,
     "account_id": str(body.get("account_id") or ""),
@@ -181,7 +223,7 @@ async def delete_grant(body: dict, user: User = Depends(get_current_user)):
   target = await read_user_by_username(str(body.get("username") or "").strip())
   if target is None:
     return JSONResponse(status_code=404, content={"error_code": "USER_NOT_FOUND", "message": "用户不存在"})
-  return _call("DELETE", "/internal/console/grants", admin=True, user=user, body={
+  return await _call("DELETE", "/internal/console/grants", admin=True, user=user, body={
     "user_id": str(target.id),
     "account_id": str(body.get("account_id") or ""),
   })
@@ -206,7 +248,7 @@ def _revision_match(body: dict | None) -> dict:
 
 @router.post("/virtual-account-applications")
 async def create_virtual_account_application(body: dict, user: User = Depends(get_current_user)):
-  return _call(
+  return await _call(
     "POST",
     "/internal/console/applications",
     admin=await user_is_admin(user),
@@ -225,7 +267,7 @@ async def list_virtual_account_applications(
   user: User = Depends(get_current_user),
 ):
   reviewer = await user_can_review(user)
-  return _call(
+  return await _call(
     "GET",
     f"/internal/console/applications?mine={1 if mine else 0}&page={page}&page_size={page_size}",
     admin=await user_is_admin(user),
@@ -236,7 +278,7 @@ async def list_virtual_account_applications(
 
 @router.get("/virtual-account-applications/{application_id}")
 async def read_virtual_account_application(application_id: str, user: User = Depends(get_current_user)):
-  return _call(
+  return await _call(
     "GET",
     f"/internal/console/applications/{quote(application_id)}",
     admin=await user_is_admin(user),
@@ -247,7 +289,7 @@ async def read_virtual_account_application(application_id: str, user: User = Dep
 
 @router.post("/virtual-account-applications/{application_id}/withdraw")
 async def withdraw_virtual_account_application(application_id: str, body: dict, user: User = Depends(get_current_user)):
-  return _call(
+  return await _call(
     "POST",
     f"/internal/console/applications/{quote(application_id)}/withdraw",
     admin=await user_is_admin(user),
@@ -261,7 +303,7 @@ async def withdraw_virtual_account_application(application_id: str, body: dict, 
 async def approve_virtual_account_application(application_id: str, body: dict, user: User = Depends(get_current_user)):
   if not await user_can_review(user):
     return JSONResponse(status_code=403, content={"error_code": "CONSOLE_FORBIDDEN", "message": "没有虚拟账号审核权限"})
-  return _call(
+  return await _call(
     "POST",
     f"/internal/console/applications/{quote(application_id)}/approve",
     admin=await user_is_admin(user),
@@ -276,7 +318,7 @@ async def approve_virtual_account_application(application_id: str, body: dict, u
 async def reject_virtual_account_application(application_id: str, body: dict, user: User = Depends(get_current_user)):
   if not await user_can_review(user):
     return JSONResponse(status_code=403, content={"error_code": "CONSOLE_FORBIDDEN", "message": "没有虚拟账号审核权限"})
-  return _call(
+  return await _call(
     "POST",
     f"/internal/console/applications/{quote(application_id)}/reject",
     admin=await user_is_admin(user),
@@ -289,7 +331,7 @@ async def reject_virtual_account_application(application_id: str, body: dict, us
 
 @router.post("/virtual-account-applications/{application_id}/advance")
 async def advance_virtual_account_application(application_id: str, user: User = Depends(get_current_user)):
-  return _call(
+  return await _call(
     "POST",
     f"/internal/console/applications/{quote(application_id)}/advance",
     admin=await user_is_admin(user),
@@ -301,7 +343,7 @@ async def advance_virtual_account_application(application_id: str, user: User = 
 
 @router.post("/virtual-account-applications/{application_id}/retry-init")
 async def retry_virtual_account_application(application_id: str, user: User = Depends(get_current_user)):
-  return _call(
+  return await _call(
     "POST",
     f"/internal/console/applications/{quote(application_id)}/retry-init",
     admin=await user_is_admin(user),
@@ -312,7 +354,7 @@ async def retry_virtual_account_application(application_id: str, user: User = De
 
 @router.post("/virtual-accounts/{public_id}/secret-delivery")
 async def deliver_virtual_account_secret(public_id: str, user: User = Depends(get_current_user)):
-  return _call(
+  return await _call(
     "POST",
     f"/internal/console/accounts/{quote(public_id)}/secret-delivery",
     admin=await user_is_admin(user),
@@ -323,7 +365,7 @@ async def deliver_virtual_account_secret(public_id: str, user: User = Depends(ge
 
 @router.post("/virtual-accounts/{public_id}/rotate-secret")
 async def rotate_virtual_account_secret(public_id: str, body: dict, user: User = Depends(get_current_user)):
-  return _call(
+  return await _call(
     "POST",
     f"/internal/console/accounts/{quote(public_id)}/rotate-secret",
     admin=await user_is_admin(user),
@@ -345,7 +387,7 @@ async def link_application(account_id: str, body: dict, user: User = Depends(get
       application = None
     if application is None:
       return JSONResponse(status_code=404, content={"error_code": "APPLICATION_NOT_FOUND", "message": "应用不存在"})
-  return _call(
+  return await _call(
     "PUT",
     f"/internal/console/accounts/{quote(account_id)}/application",
     admin=True,

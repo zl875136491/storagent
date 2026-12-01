@@ -1,3 +1,5 @@
+import os
+
 # 业务接口版本前缀。v1 起所有业务路由统一挂载在该前缀下，历史未带版本号的 `/api/*`
 # 路径不再提供（其鉴权模型不安全，已被 v1 的能力令牌机制完全取代）。
 API_V1_PREFIX = "/api/v1"
@@ -5,6 +7,24 @@ API_V1_PREFIX = "/api/v1"
 # v2 keeps v1 online. New versioned routes live beside their v1 counterparts
 # so clients can upgrade independently instead of relying on a flag in one API.
 API_V2_PREFIX = "/api/v2"
+
+VIRTUAL_STORAGE_BUCKET_PREFIX = "vs-pool-"
+DEFAULT_VIRTUAL_STORAGE_BUCKET = "vs-pool-v1"
+
+
+def is_virtual_storage_bucket(bucket_name: str) -> bool:
+  """Return True when a bucket belongs to virtual storage shared pools."""
+  normalized = (bucket_name or "").strip().lower()
+  if not normalized:
+    return False
+  if normalized.startswith(VIRTUAL_STORAGE_BUCKET_PREFIX):
+    return True
+  configured = {
+    os.getenv("VS_MINIO_BUCKET", "").strip().lower(),
+    os.getenv("VS_TEST_MINIO_BUCKET", "").strip().lower(),
+  }
+  configured.discard("")
+  return normalized in configured
 
 # 数据面能力令牌（capability token）允许的动作：仅覆盖前端可直连的两个数据面接口。
 CAPABILITY_ACTION_UPLOAD_PART = "upload_part"

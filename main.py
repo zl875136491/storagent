@@ -14,6 +14,11 @@ from src.core.middleware import RequestContextMiddleware, UploadBodyLimitMiddlew
 from src.modules.storage.operations import (
   shutdown_background_operations,
 )
+from src.virtual_storage.app import (
+  mount_virtual_storage_into_main_app,
+  shutdown_virtual_storage,
+  startup_virtual_storage,
+)
 import asyncio
 
 app_description = """
@@ -34,6 +39,7 @@ async def lifespan(app: FastAPI):
 
   # 2. 初始化数据库
   await init_db()
+  await startup_virtual_storage(app, embedded=True)
   
   # 3. 初始化项目
   await init_project()
@@ -78,6 +84,10 @@ async def lifespan(app: FastAPI):
   except Exception:
     pass
   try:
+    await shutdown_virtual_storage()
+  except Exception:
+    pass
+  try:
     await close_db()
   except Exception:
     pass
@@ -100,6 +110,7 @@ def create_app() -> FastAPI:
 
   register_exception(app)
   register_api(app)
+  mount_virtual_storage_into_main_app(app)
   app.add_middleware(RequestContextMiddleware)
 
   if settings.BACKEND_CORS_ORIGINS:
@@ -112,7 +123,7 @@ def create_app() -> FastAPI:
       # 但配合下面的 max_age，同一 origin+method+header 组合的预检结果会
       # 被浏览器缓存复用，避免每次业务请求都重新走一次 OPTIONS 预检。
       allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-      allow_headers=["Authorization", "Content-Type", "x-api-key", "x-demo-api-key-id"],
+      allow_headers=["Authorization", "Content-Type", "x-api-key", "x-demo-api-key-id", "Idempotency-Key", "If-Match"],
       max_age=settings.BACKEND_CORS_MAX_AGE_SECONDS,
     )
 

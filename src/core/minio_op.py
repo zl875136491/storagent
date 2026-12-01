@@ -7,6 +7,7 @@ from minio import Minio
 from urllib3 import PoolManager, Timeout
 from typing import Any, List
 
+from src.configs.consts import is_virtual_storage_bucket
 from src.core.exception import CustomException, ErrorDesc
 from src.utils.helpers import build_file_tree
 from src.modules.public.crud import create_shell_command_log
@@ -565,6 +566,8 @@ def _get_buckets_info_sync(client: Minio) -> list[dict[str, Any]]:
   buckets = client.list_buckets()
   results = []
   for bucket in buckets:
+    if is_virtual_storage_bucket(bucket.name):
+      continue
     # 获取桶内对象（递归列出所有对象以获取最新状态）
     objects = client.list_objects(bucket.name, recursive=True)
     total_size = 0
@@ -593,6 +596,8 @@ def _list_server_object_rows_sync(
   buckets: list[dict[str, Any]] = []
   objects: list[dict[str, Any]] = []
   for bucket in client.list_buckets():
+    if is_virtual_storage_bucket(bucket.name):
+      continue
     buckets.append({
       "name": bucket.name,
       "created_at": bucket.creation_date,
@@ -739,7 +744,10 @@ async def list_server_buckets(
     key = str(item.get("key") or item.get("name") or "").strip()
     if not key:
       continue
-    buckets.add(key.rstrip("/").rsplit("/", 1)[0])
+    bucket_name = key.rstrip("/").rsplit("/", 1)[0]
+    if is_virtual_storage_bucket(bucket_name):
+      continue
+    buckets.add(bucket_name)
   return True, sorted(buckets), "", elapsed_ms
 
 

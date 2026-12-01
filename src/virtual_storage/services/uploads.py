@@ -21,7 +21,13 @@ from src.virtual_storage.models.documents import (
   UploadSession,
   VirtualObject,
 )
-from src.virtual_storage.services.quota import commit_reservation, release_reservation, reserve_upload
+from src.virtual_storage.services.quota import (
+  commit_reservation,
+  release_reservation,
+  reserve_upload,
+  rollback_commit_reservation,
+  rollback_reserve_upload,
+)
 from src.virtual_storage.services.support import new_id, stamp, write_audit
 from src.virtual_storage.settings import get_settings
 
@@ -82,24 +88,41 @@ async def _create_empty_object(tenant, account, object_key: str, content_type: s
       upload_id=upload_id,
       session=session,
     )
-    await UploadSession(
-      upload_id=upload_id,
-      account_id=account.account_id,
-      tenant_id=tenant.tenant_id,
-      home_region=account.home_region,
-      object_key=object_key,
-      object_id=object_id,
-      storage_key=storage_key,
-      bucket=settings.minio_bucket,
-      size_bytes=0,
-      state="completing",
-      reservation_held=True,
-      created_at=stamp(),
-      updated_at=stamp(),
-    ).insert(session=session)
+    try:
+      await UploadSession(
+        upload_id=upload_id,
+        account_id=account.account_id,
+        tenant_id=tenant.tenant_id,
+        home_region=account.home_region,
+        object_key=object_key,
+        object_id=object_id,
+        storage_key=storage_key,
+        bucket=settings.minio_bucket,
+        size_bytes=0,
+        state="completing",
+        reservation_held=True,
+        created_at=stamp(),
+        updated_at=stamp(),
+      ).insert(session=session)
+    except Exception:
+      if session is None:
+        await rollback_reserve_upload(
+          account_id=account.account_id,
+          tenant_id=tenant.tenant_id,
+          size_bytes=0,
+          upload_id=upload_id,
+        )
+      raise
   stored = await UploadSession.find_one(UploadSession.upload_id == upload_id)
   try:
-    etag = gateway.put_bytes(stored.bucket, stored.storage_key, b"", content_type)
+    try:
+      etag = gateway.put_bytes(stored.bucket, stored.storage_key, b"", content_type)
+    except S3Error as first_err:
+      if first_err.code == "NoSuchBucket":
+        gateway.ensure_bucket(stored.bucket)
+        etag = gateway.put_bytes(stored.bucket, stored.storage_key, b"", content_type)
+      else:
+        raise
   except UnknownMinioResult:
     await _mark_uncertain(upload_id)
     stored = await UploadSession.find_one(UploadSession.upload_id == upload_id)
@@ -153,21 +176,31 @@ async def create_upload(
         upload_id=upload_id,
         session=session,
       )
-      await UploadSession(
-        upload_id=upload_id,
-        account_id=account.account_id,
-        tenant_id=tenant.tenant_id,
-        home_region=account.home_region,
-        object_key=object_key,
-        object_id=object_id,
-        storage_key=storage_key,
-        bucket=settings.minio_bucket,
-        size_bytes=size_bytes,
-        state="initializing",
-        reservation_held=True,
-        created_at=stamp(),
-        updated_at=stamp(),
-      ).insert(session=session)
+      try:
+        await UploadSession(
+          upload_id=upload_id,
+          account_id=account.account_id,
+          tenant_id=tenant.tenant_id,
+          home_region=account.home_region,
+          object_key=object_key,
+          object_id=object_id,
+          storage_key=storage_key,
+          bucket=settings.minio_bucket,
+          size_bytes=size_bytes,
+          state="initializing",
+          reservation_held=True,
+          created_at=stamp(),
+          updated_at=stamp(),
+        ).insert(session=session)
+      except Exception:
+        if session is None:
+          await rollback_reserve_upload(
+            account_id=account.account_id,
+            tenant_id=tenant.tenant_id,
+            size_bytes=size_bytes,
+            upload_id=upload_id,
+          )
+        raise
     await run_transaction(_reserve)
   except DuplicateKeyError as exc:
     current = await UploadSession.find_one(
@@ -196,9 +229,18 @@ async def _bind_or_initiate(session: UploadSession, gateway: MinioGateway, conte
       if len(found) > 1:
         await _mark_uncertain(session.upload_id)
         return
-      minio_upload_id = found[0] if found else gateway.create_multipart(
-        session.bucket, session.storage_key, session.upload_id, content_type,
-      )
+      try:
+        minio_upload_id = found[0] if found else gateway.create_multipart(
+          session.bucket, session.storage_key, session.upload_id, content_type,
+        )
+      except S3Error as first_err:
+        if first_err.code == "NoSuchBucket" and not found:
+          gateway.ensure_bucket(session.bucket)
+          minio_upload_id = gateway.create_multipart(
+            session.bucket, session.storage_key, session.upload_id, content_type,
+          )
+        else:
+          raise
   except UnknownMinioResult:
     await _mark_uncertain(session.upload_id)
     return
@@ -470,26 +512,43 @@ async def _publish(session: UploadSession, etag: str) -> None:
     )
     if updated.modified_count != 1:
       return
-    await commit_reservation(
-      account_id=session.account_id,
-      tenant_id=session.tenant_id,
-      size_bytes=session.size_bytes,
-      upload_id=session.upload_id,
-      session=db_session,
-    )
-    await VirtualObject(
-      object_id=session.object_id,
-      account_id=session.account_id,
-      tenant_id=session.tenant_id,
-      object_key=session.object_key,
-      storage_key=session.storage_key,
-      bucket=session.bucket,
-      size_bytes=session.size_bytes,
-      etag=etag,
-      state="active",
-      created_at=stamp(),
-      updated_at=stamp(),
-    ).insert(session=db_session)
+    committed = False
+    try:
+      await commit_reservation(
+        account_id=session.account_id,
+        tenant_id=session.tenant_id,
+        size_bytes=session.size_bytes,
+        upload_id=session.upload_id,
+        session=db_session,
+      )
+      committed = True
+      await VirtualObject(
+        object_id=session.object_id,
+        account_id=session.account_id,
+        tenant_id=session.tenant_id,
+        object_key=session.object_key,
+        storage_key=session.storage_key,
+        bucket=session.bucket,
+        size_bytes=session.size_bytes,
+        etag=etag,
+        state="active",
+        created_at=stamp(),
+        updated_at=stamp(),
+      ).insert(session=db_session)
+    except Exception:
+      if db_session is None:
+        if committed:
+          await rollback_commit_reservation(
+            account_id=session.account_id,
+            tenant_id=session.tenant_id,
+            size_bytes=session.size_bytes,
+            upload_id=session.upload_id,
+          )
+        await UploadSession.get_motor_collection().update_one(
+          {"upload_id": session.upload_id},
+          {"$set": {"state": "reconciling", "reservation_held": True, "updated_at": stamp()}},
+        )
+      raise
     await write_audit(
       account_id=session.account_id,
       tenant_id=session.tenant_id,

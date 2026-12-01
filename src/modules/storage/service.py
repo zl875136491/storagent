@@ -4,6 +4,7 @@ from typing import List
 
 from bson import ObjectId
 
+from src.configs.consts import is_virtual_storage_bucket
 from src.core.exception import CustomException, ErrorDesc
 from src.modules.public import crud as public_crud
 from src.modules.storage import crud as storage_crud
@@ -120,7 +121,6 @@ async def create_minio_server(
   except Exception as e:
     await minio_server_obj.delete()
     from src.core import audit, metrics as metrics_mod
-    from src.core.exception import CustomException, ErrorDesc
     metrics_mod.incr("sync_failures_total")
     audit.audit("minio_server.create", resource=region_obj.name, detail=str(e), success=False)
     raise CustomException(ErrorDesc.SYNC_FAILED, f"Server 同步到 Etcd 失败: {e}")
@@ -168,7 +168,6 @@ async def update_minio_server(
     )
   except Exception as e:
     from src.core import audit, metrics as metrics_mod
-    from src.core.exception import CustomException, ErrorDesc
     metrics_mod.incr("sync_failures_total")
     audit.audit("minio_server.update", resource=str(minio_server_id), detail=str(e), success=False)
     raise CustomException(ErrorDesc.SYNC_FAILED, f"Server 更新同步到 Etcd 失败: {e}")
@@ -202,6 +201,8 @@ async def get_buckets() -> List[str]:
   for server_name in server_names:
     buckets = await get_server_buckets(server_name)
     for bucket_name in buckets:
+      if is_virtual_storage_bucket(bucket_name):
+        continue
       if bucket_name not in bucket_data:
         if bucket_name in app_infos:
           app_info = app_infos[bucket_name]

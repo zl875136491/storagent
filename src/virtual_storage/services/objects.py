@@ -101,13 +101,21 @@ async def soft_delete(tenant_id: str, object_id: str) -> dict:
     if updated.modified_count != 1:
       current = await VirtualObject.find_one(VirtualObject.object_id == object_id, session=session)
       return object_view(current)
-    await move_used_to_trash(
-      account_id=obj.account_id,
-      tenant_id=tenant_id,
-      size_bytes=obj.size_bytes,
-      object_id=object_id,
-      session=session,
-    )
+    try:
+      await move_used_to_trash(
+        account_id=obj.account_id,
+        tenant_id=tenant_id,
+        size_bytes=obj.size_bytes,
+        object_id=object_id,
+        session=session,
+      )
+    except Exception:
+      if session is None:
+        await VirtualObject.get_motor_collection().update_one(
+          {"object_id": object_id, "state": "soft_deleted"},
+          {"$set": {"state": "active", "soft_deleted_at": None, "purge_after": None, "updated_at": stamp()}},
+        )
+      raise
     await write_audit(
       account_id=obj.account_id,
       tenant_id=tenant_id,
@@ -138,13 +146,26 @@ async def restore_object(tenant_id: str, object_id: str) -> dict:
     )
     if updated.modified_count != 1:
       raise ConflictError("清除已经开始，不能恢复")
-    await move_trash_to_used(
-      account_id=obj.account_id,
-      tenant_id=tenant_id,
-      size_bytes=obj.size_bytes,
-      object_id=object_id,
-      session=session,
-    )
+    try:
+      await move_trash_to_used(
+        account_id=obj.account_id,
+        tenant_id=tenant_id,
+        size_bytes=obj.size_bytes,
+        object_id=object_id,
+        session=session,
+      )
+    except Exception:
+      if session is None:
+        await VirtualObject.get_motor_collection().update_one(
+          {"object_id": object_id, "state": "active"},
+          {"$set": {
+            "state": "soft_deleted",
+            "soft_deleted_at": obj.soft_deleted_at,
+            "purge_after": obj.purge_after,
+            "updated_at": stamp(),
+          }},
+        )
+      raise
   refreshed = await VirtualObject.find_one(VirtualObject.object_id == object_id)
   return object_view(refreshed)
 
@@ -203,11 +224,19 @@ async def purge_object(object_id: str, gateway: MinioGateway, *, force: bool = F
     )
     if updated.modified_count != 1:
       return {"action": "already_released"}
-    await release_trash_once(
-      account_id=obj.account_id,
-      tenant_id=obj.tenant_id,
-      size_bytes=obj.size_bytes,
-      object_id=object_id,
-      session=session,
-    )
+    try:
+      await release_trash_once(
+        account_id=obj.account_id,
+        tenant_id=obj.tenant_id,
+        size_bytes=obj.size_bytes,
+        object_id=object_id,
+        session=session,
+      )
+    except Exception:
+      if session is None:
+        await VirtualObject.get_motor_collection().update_one(
+          {"object_id": object_id, "state": "purged"},
+          {"$set": {"state": "purge_pending", "trash_released": False, "purged_at": None, "updated_at": stamp()}},
+        )
+      raise
   return {"action": "purged", "object_id": object_id}

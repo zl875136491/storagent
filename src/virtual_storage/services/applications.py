@@ -306,7 +306,7 @@ async def reject_application(application_id: str, if_match: str, reason: str) ->
   return await application_state(item)
 
 
-async def _open_delivery(account: VirtualAccount, secret: str, session=None) -> None:
+async def _open_delivery(account: VirtualAccount, secret: str, session=None) -> str:
   settings = get_settings()
   now = stamp()
   delivery = KeyDelivery(
@@ -323,6 +323,7 @@ async def _open_delivery(account: VirtualAccount, secret: str, session=None) -> 
     created_at=now,
   )
   await delivery.insert(session=session)
+  return delivery.delivery_id
 
 
 async def _materialize(item: VirtualAccountApplication, secret: str, session) -> None:
@@ -337,52 +338,68 @@ async def _materialize(item: VirtualAccountApplication, secret: str, session) ->
   settings = get_settings()
   public_id = current.public_account_id
   account = await VirtualAccount.find_one(VirtualAccount.public_account_id == public_id, session=session)
-  if account is None:
-    pool_id = f"vs-pool-{settings.home_region}"
-    pool = await BucketPool.find_one(BucketPool.pool_id == pool_id, session=session)
-    if pool is None:
-      pool = BucketPool(
-        pool_id=pool_id,
-        endpoint=settings.minio_endpoint,
-        access_key_enc=encrypt_secret(settings.minio_access_key) if settings.minio_access_key else "",
-        secret_key_enc=encrypt_secret(settings.minio_secret_key) if settings.minio_secret_key else "",
-        secure=settings.minio_secure,
-        region=settings.home_region,
-        bucket=settings.minio_bucket,
-        registered_in_legacy_scan=False,
-      )
-      await pool.insert(session=session)
-    account = VirtualAccount(
-      account_id=new_id("acct"),
-      app_name=public_id,
-      public_account_id=public_id,
-      credential_version=1,
-      display_name=public_id,
-      home_region=settings.home_region,
-      pool_id=pool.pool_id,
-      management_credential_hash=hash_management_credential(secret),
-      management_credential_hint=hint(secret),
-      quota_bytes_total=current.approved_quota_bytes,
-      quota_objects_total=current.approved_quota_objects,
-      created_at=stamp(),
-      updated_at=stamp(),
-    )
-    await account.insert(session=session)
-    if current.owner_user_id:
-      await VirtualAccountGrant(
-        grant_id=new_id("grant"),
-        account_id=account.account_id,
-        user_id=current.owner_user_id,
-        username=current.owner_username,
+  created_account_id = ""
+  created_grant_id = ""
+  created_delivery_id = ""
+  try:
+    if account is None:
+      pool_id = f"vs-pool-{settings.home_region}"
+      pool = await BucketPool.find_one(BucketPool.pool_id == pool_id, session=session)
+      if pool is None:
+        pool = BucketPool(
+          pool_id=pool_id,
+          endpoint=settings.minio_endpoint,
+          access_key_enc=encrypt_secret(settings.minio_access_key) if settings.minio_access_key else "",
+          secret_key_enc=encrypt_secret(settings.minio_secret_key) if settings.minio_secret_key else "",
+          secure=settings.minio_secure,
+          region=settings.home_region,
+          bucket=settings.minio_bucket,
+          registered_in_legacy_scan=False,
+        )
+        await pool.insert(session=session)
+      account = VirtualAccount(
+        account_id=new_id("acct"),
+        app_name=public_id,
+        public_account_id=public_id,
+        credential_version=1,
+        display_name=public_id,
+        home_region=settings.home_region,
+        pool_id=pool.pool_id,
+        management_credential_hash=hash_management_credential(secret),
+        management_credential_hint=hint(secret),
+        quota_bytes_total=current.approved_quota_bytes,
+        quota_objects_total=current.approved_quota_objects,
         created_at=stamp(),
-      ).insert(session=session)
-    await _open_delivery(account, secret, session)
-  current.account_id = account.account_id
-  current.init_status = "active"
-  current.init_error = ""
-  current.revision += 1
-  current.updated_at = stamp()
-  await current.save(session=session)
+        updated_at=stamp(),
+      )
+      await account.insert(session=session)
+      created_account_id = account.account_id
+      if current.owner_user_id:
+        grant = VirtualAccountGrant(
+          grant_id=new_id("grant"),
+          account_id=account.account_id,
+          user_id=current.owner_user_id,
+          username=current.owner_username,
+          created_at=stamp(),
+        )
+        await grant.insert(session=session)
+        created_grant_id = grant.grant_id
+      created_delivery_id = await _open_delivery(account, secret, session)
+    current.account_id = account.account_id
+    current.init_status = "active"
+    current.init_error = ""
+    current.revision += 1
+    current.updated_at = stamp()
+    await current.save(session=session)
+  except Exception:
+    if session is None:
+      if created_delivery_id:
+        await KeyDelivery.get_motor_collection().delete_one({"delivery_id": created_delivery_id})
+      if created_grant_id:
+        await VirtualAccountGrant.get_motor_collection().delete_one({"grant_id": created_grant_id})
+      if created_account_id:
+        await VirtualAccount.get_motor_collection().delete_one({"account_id": created_account_id})
+    raise
 
 
 async def advance_application(application_id: str) -> dict:

@@ -62,6 +62,7 @@ def register_api(app: FastAPI):
   # Unchanged domains keep their existing request/response contract behind a
   # version-specific route+service pair; clients can upgrade URLs uniformly.
   v2_router.include_router(public_v2_router, tags=["公共模块 v2"], prefix="/public")
+  v2_router.include_router(virtual_console_router, tags=["虚拟账号控制台 v2"])
   v2_router.include_router(auth_v2_router, tags=["认证模块 v2"], prefix="/auth")
   v2_router.include_router(files_v2_router, tags=["文件模块 v2"], prefix="/files")
   v2_router.include_router(storage_v2_router, tags=["存储模块 v2"], prefix="/storage")

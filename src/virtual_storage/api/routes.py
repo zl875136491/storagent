@@ -36,6 +36,7 @@ from src.virtual_storage.services.uploads import (
 from src.virtual_storage.settings import get_settings
 
 router = APIRouter()
+health_router = APIRouter()
 CONSOLE_PATH = __file__.rsplit("/", 2)[0] + "/console/index.html"
 
 
@@ -103,15 +104,33 @@ def _stored_subject(request: Request, account) -> str:
   return request.app.state.session_subjects.get(account.account_id, "")
 
 
-@router.get("/ready")
-async def ready():
+def _readiness_payload() -> dict:
+  from src.virtual_storage.core.database import is_initialized, supports_transactions
   settings = get_settings()
-  return {"status": "ok", "region": settings.region, "transactions": True, "service": "virtual-storage"}
+  tx_supported = supports_transactions()
+  return {
+    "status": "ok" if is_initialized() else "starting",
+    "region": settings.region,
+    "home_region": settings.home_region,
+    "transactions": tx_supported,
+    "mode": "replica_set" if tx_supported else "standalone",
+    "service": "virtual-storage",
+  }
 
 
-@router.get("/healthz")
+@health_router.get("/ready")
+async def ready():
+  return _readiness_payload()
+
+
+@health_router.get("/healthz")
 async def healthz():
   return {"status": "ok"}
+
+
+@router.get("/api/virtual-storage/v1/ready")
+async def api_ready():
+  return _readiness_payload()
 
 
 def _oauth_error(exc) -> JSONResponse:
@@ -838,7 +857,7 @@ async def console_rotate_secret(
   return await rotate_secret(public_id, user_id, username, is_admin, if_match or "")
 
 
-def install_error_handler(app):
+def install_error_handler(app, *, include_operation_failure: bool = True):
   @app.exception_handler(VirtualStorageError)
   async def _handle(_request, exc: VirtualStorageError):
     return JSONResponse(status_code=exc.status_code, content=to_http_exception(exc).detail)
@@ -846,7 +865,10 @@ def install_error_handler(app):
   from pymongo.errors import OperationFailure
 
   @app.exception_handler(OperationFailure)
-  async def _write_conflict(_request, exc: OperationFailure):
+  async def _write_conflict(request, exc: OperationFailure):
     if exc.code == 112:
       return JSONResponse(status_code=409, content={"error_code": "WRITE_CONFLICT", "message": "并发写入冲突，请重试"})
-    return JSONResponse(status_code=500, content={"error_code": "DATABASE_WRITE_FAILED", "message": "数据库写入失败"})
+    if include_operation_failure:
+      return JSONResponse(status_code=500, content={"error_code": "DATABASE_WRITE_FAILED", "message": "数据库写入失败"})
+    from src.core.exception import all_exception_handler
+    return await all_exception_handler(request, exc)

@@ -40,47 +40,9 @@ celery_app.conf.update(
 )
 
 
-async def _scan() -> None:
-  from src.virtual_storage.core.database import close_virtual_storage_db, init_virtual_storage_db
-  from src.virtual_storage.core.minio_gateway import MinioGateway
-  from src.virtual_storage.models.documents import Tenant, UploadSession, VirtualObject
-  from src.virtual_storage.services.lifecycle import advance_retire
-  from src.virtual_storage.services.objects import purge_object
-  from src.virtual_storage.services.reconcile import reconcile_tenant
-  from src.virtual_storage.services.uploads import drive_session
-  from src.utils.helpers import utc_now
-
-  await init_virtual_storage_db()
-  try:
-    gateway = MinioGateway()
-    worker_id = f"vs-{_settings.region}"
-    sessions = await UploadSession.find(
-      {"reservation_held": True, "state": {"$in": ["initializing", "completing", "aborting", "reconciling"]}},
-    ).to_list()
-    for item in sessions:
-      if item.home_region != _settings.region:
-        continue
-      await drive_session(item.upload_id, gateway, worker_id)
-    from src.virtual_storage.models.documents import VirtualAccount
-    tenants = await Tenant.find({"state": {"$in": ["retiring", "purge_pending"]}}).to_list()
-    for tenant in tenants:
-      account = await VirtualAccount.find_one(VirtualAccount.account_id == tenant.account_id)
-      if account is None or account.home_region != _settings.region:
-        continue
-      await advance_retire(tenant.tenant_id, gateway, worker_id)
-      await reconcile_tenant(tenant.tenant_id)
-    due = await VirtualObject.find(
-      {"state": "soft_deleted", "purge_after": {"$lte": utc_now()}},
-    ).to_list()
-    for obj in due:
-      account = await VirtualAccount.find_one(VirtualAccount.account_id == obj.account_id)
-      if account is None or account.home_region != _settings.region:
-        continue
-      await purge_object(obj.object_id, gateway)
-    from src.virtual_storage.services.applications import advance_pending
-    await advance_pending()
-  finally:
-    await close_virtual_storage_db()
+async def _scan() -> dict[str, int]:
+  from src.virtual_storage.workers.scan import run_scan_once
+  return await run_scan_once(embedded=False)
 
 
 @celery_app.task(name="virtual_storage.scan")
