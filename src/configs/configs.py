@@ -172,6 +172,10 @@ class Settings(BaseSettings):
   REPLICATION_RECONCILE_INTERVAL_SECONDS: float = 300.0
   REPLICATION_LOCK_TTL_SECONDS: int = 120
   REPLICATION_LOCK_TIMEOUT_SECONDS: int = 10
+  # Ignore MinIO exponential rate-decay tails below 10 KiB/s when the queue is empty.
+  REPLICATION_ACTIVE_RATE_THRESHOLD_BPS: float = 10240.0
+  REPLICATION_READINESS_TARGET_PERCENT: float = 90.0
+  REPLICATION_WATERMARK_BUFFER_SECONDS: int = 10800
 
   # Storage operations and cluster self-healing
   # Object-index listing is a Celery job, not a details-page refresh.

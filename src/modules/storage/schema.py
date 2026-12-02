@@ -173,6 +173,32 @@ StatusReasonSeverity = Literal[
 ReplicationResyncStatus = Literal[
   "idle", "running", "completed", "partial", "failed", "unknown"
 ]
+HistoricalFailureState = Literal[
+  "none", "historical_only", "verified_by_resync", "active_or_unresolved"
+]
+
+
+class ReplicationReadinessBucketRegion(BaseModel):
+  region: str
+  object_count: int = 0
+  readiness_percent: float = 0.0
+  compliant: bool = True
+
+
+class ReplicationReadinessEstimate(BaseModel):
+  available: bool = False
+  method: str = "common_watermark_estimate"
+  target_percent: float = 90.0
+  watermark_at: datetime | None = None
+  cutoff_buffer_seconds: int = 10800
+  baseline_object_count: int = 0
+  min_region_object_count: int = 0
+  readiness_percent: float | None = None
+  compliant: bool | None = None
+  covered_region_count: int = 0
+  expected_region_count: int = 0
+  message: str = ""
+  regions: list[ReplicationReadinessBucketRegion] = Field(default_factory=list)
 
 
 class ReplicationStatusReason(BaseModel):
@@ -201,6 +227,12 @@ class ReplicationTargetMetric(BaseModel):
   recent_failed_count: int = 0
   recent_failed_bytes: int = 0
   current_rate_bps: float = 0
+  historical_failure_state: HistoricalFailureState = "none"
+  mrf_dropped_count: int = 0
+  readiness_percent: float | None = None
+  readiness_compliant: bool | None = None
+  readiness_object_count: int | None = None
+  readiness_baseline_count: int | None = None
   resync_status: ReplicationResyncStatus = "idle"
   resync_reset_id: str = ""
   resync_started_at: datetime | None = None
@@ -227,6 +259,7 @@ class ReplicationSourceMetric(BaseModel):
   recent_failed_count: int = 0
   recent_failed_bytes: int = 0
   mrf_failed_last_5m: int = 0
+  mrf_dropped_since_uptime: int = 0
   retries_total: int = 0
   current_rate_bps: float = 0
   expected_target_count: int = 0
@@ -241,6 +274,7 @@ class ReplicationBucketMetric(BaseModel):
   status: OperationStatus
   sources: list[ReplicationSourceMetric]
   status_reasons: list[ReplicationStatusReason] = Field(default_factory=list)
+  readiness: ReplicationReadinessEstimate | None = None
 
 
 class ReplicationOperationsSummary(BaseModel):
@@ -260,6 +294,7 @@ class ReplicationOperationsSummary(BaseModel):
   mrf_failed_last_5m: int = 0
   current_rate_bps: float = 0
   status_reasons: list[ReplicationStatusReason] = Field(default_factory=list)
+  readiness: ReplicationReadinessEstimate | None = None
 
 
 class ReplicationOperationsResponse(BaseModel):
@@ -426,6 +461,11 @@ class ClusterHealthItem(BaseModel):
   critical_disks: int = 0
   health_reasons: list[str] = Field(default_factory=list)
   drives: list[ClusterDriveHealth] = Field(default_factory=list)
+  readiness_percent: float | None = None
+  readiness_compliant: bool | None = None
+  readiness_object_count: int | None = None
+  readiness_baseline_count: int | None = None
+  readiness_watermark_at: datetime | None = None
 
 
 class ClusterHealthSummary(BaseModel):
@@ -444,6 +484,7 @@ class ClusterHealthSummary(BaseModel):
   raw_used_bytes: int = 0
   logical_usage_bytes: int = 0
   object_count: int = 0
+  readiness: ReplicationReadinessEstimate | None = None
 
 
 class ClusterHealthResponse(BaseModel):

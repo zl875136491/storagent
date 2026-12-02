@@ -1,12 +1,12 @@
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 from bson import ObjectId
 
 from src.core import minio_op
-from src.modules.storage import crud, operations, route, schema, service
+from src.modules.storage import crud, operations, readiness, route, schema, service
 from src.utils.helpers import utc_now
 
 
@@ -530,9 +530,10 @@ def test_historical_replication_failures_do_not_keep_link_degraded():
   assert result["failed_count"] == 383
   assert result["recent_failed_count"] == 0
   assert result["targets"][0]["status"] == "healthy"
+  assert result["targets"][0]["historical_failure_state"] == "verified_by_resync"
 
 
-def test_historical_failures_without_resync_record_remain_degraded():
+def test_historical_failures_without_resync_are_diagnostic_not_degraded():
   arn = "arn:minio:replication::kunshan:one-v2"
   payload = {
     "replicationstats": {"currStats": {
@@ -569,8 +570,125 @@ def test_historical_failures_without_resync_record_remain_degraded():
   assert result["targets"][0]["resync_status"] == "idle"
   assert result["targets"][0]["failed_count"] == 80
   assert result["targets"][0]["recent_failed_count"] == 0
-  assert result["targets"][0]["status"] == "degraded"
-  assert result["status"] == "degraded"
+  assert result["targets"][0]["historical_failure_state"] == "historical_only"
+  assert result["targets"][0]["status"] == "healthy"
+  assert result["status"] == "healthy"
+  reasons = {item["code"]: item for item in result["targets"][0]["status_reasons"]}
+  assert reasons["historical_failures_unresynced"]["severity"] == "info"
+  schema.ReplicationSourceMetric.model_validate(result)
+
+
+def test_mrf_dropped_objects_without_completed_resync_trigger_degraded():
+  arn = "arn:minio:replication::kunshan:com-port-log-archive"
+  payload = {
+    "replicationstats": {
+      "currStats": {
+        "Stats": {arn: {
+          "replicationCount": 530_000,
+          "failed": {
+            "lastHour": {"count": 0, "bytes": 0},
+            "totals": {"count": 80, "bytes": 1024},
+          },
+        }},
+        "failed": {
+          "lastHour": {"count": 0, "bytes": 0},
+          "totals": {"count": 80, "bytes": 1024},
+        },
+        "queued": {"curr": {"count": 0, "bytes": 0}},
+      },
+      "queueStats": {"nodes": [{
+        "mrfStats": {"failedCount_last5min": 1, "droppedCount_since_uptime": 5},
+      }]},
+    },
+    "remoteTargets": [{
+      "endpoint": "10.8.136.107:9000",
+      "arn": arn,
+      "isOnline": True,
+    }],
+  }
+
+  degraded = operations.parse_replication_source(
+    "beijing",
+    payload,
+    server_names=["beijing", "kunshan"],
+    endpoints={"10.8.136.107:9000": "kunshan"},
+    elapsed_ms=8,
+    resync_by_arn={},
+  )
+  assert degraded["status"] == "degraded"
+  assert degraded["targets"][0]["status"] == "degraded"
+  assert degraded["targets"][0]["historical_failure_state"] == "active_or_unresolved"
+  assert degraded["targets"][0]["mrf_dropped_count"] == 5
+
+  verified = operations.parse_replication_source(
+    "beijing",
+    payload,
+    server_names=["beijing", "kunshan"],
+    endpoints={"10.8.136.107:9000": "kunshan"},
+    elapsed_ms=8,
+    resync_by_arn=operations.parse_replication_resync_status({
+      "resyncInfo": {"target": [{"arn": arn, "resyncStatus": "Completed"}]},
+    }),
+  )
+  assert verified["status"] == "healthy"
+  assert verified["targets"][0]["status"] == "healthy"
+  assert verified["targets"][0]["historical_failure_state"] == "verified_by_resync"
+
+
+def test_low_decay_rate_with_empty_queue_stays_healthy_while_real_transfer_syncs():
+  arn = "arn:minio:replication::beijing:com-port-log-archive"
+  payload = {
+    "replicationstats": {
+      "currStats": {
+        "Stats": {arn: {"failed": {"lastHour": {"count": 0}, "totals": {"count": 0}}}},
+        "queued": {"curr": {"count": 0, "bytes": 0}},
+      },
+      "queueStats": {"nodes": [{
+        "tgtTransferStats": {arn: {"Total": {"currRate": 2283.5}}},
+      }]},
+    },
+    "remoteTargets": [{
+      "endpoint": "10.32.129.241:9000",
+      "arn": arn,
+      "isOnline": True,
+    }],
+  }
+
+  tail_idle = operations.parse_replication_source(
+    "kunshan",
+    payload,
+    server_names=["kunshan", "beijing"],
+    endpoints={"10.32.129.241:9000": "beijing"},
+    elapsed_ms=8,
+  )
+  assert tail_idle["current_rate_bps"] == 2283.5
+  assert tail_idle["targets"][0]["status"] == "healthy"
+  assert tail_idle["status"] == "healthy"
+
+  # Non-empty queue + transfer rate keeps syncing even if rate is small.
+  payload["replicationstats"]["currStats"]["queued"]["curr"]["count"] = 3
+  queued_sync = operations.parse_replication_source(
+    "kunshan",
+    payload,
+    server_names=["kunshan", "beijing"],
+    endpoints={"10.32.129.241:9000": "beijing"},
+    elapsed_ms=8,
+  )
+  assert queued_sync["targets"][0]["status"] == "syncing"
+  assert queued_sync["status"] == "syncing"
+
+  # High throughput (>= threshold) marks syncing even when queued just drained.
+  payload["replicationstats"]["currStats"]["queued"]["curr"]["count"] = 0
+  payload["replicationstats"]["queueStats"]["nodes"][0]["tgtTransferStats"][arn]["Total"]["currRate"] = 25_000.0
+  fast_transfer = operations.parse_replication_source(
+    "kunshan",
+    payload,
+    server_names=["kunshan", "beijing"],
+    endpoints={"10.32.129.241:9000": "beijing"},
+    elapsed_ms=8,
+  )
+  assert fast_transfer["targets"][0]["status"] == "syncing"
+  assert fast_transfer["status"] == "syncing"
 
 
 @pytest.mark.asyncio
@@ -1245,3 +1363,210 @@ async def test_legacy_orphan_route_keeps_orphan_vocabulary(monkeypatch):
     "missing_servers": ["tianjin"],
   }]
   schema.OrphanBucketOperationsResponse.model_validate(result)
+
+
+def test_build_watermark_readiness_from_counts_evaluates_90_percent_target():
+  watermark = datetime(2026, 11, 30, 20, 0, tzinfo=timezone.utc)
+  ok_res = readiness.build_watermark_readiness_from_counts(
+    ["beijing", "hangzhou", "kunshan"],
+    {"beijing": 100_000, "hangzhou": 99_999, "kunshan": 100_000},
+    watermark_at=watermark,
+    cutoff_buffer_seconds=10800,
+    target_percent=90.0,
+  )
+  assert ok_res["available"] is True
+  assert ok_res["baseline_object_count"] == 100_000
+  assert ok_res["min_region_object_count"] == 99_999
+  assert ok_res["readiness_percent"] == 99.99
+  assert ok_res["compliant"] is True
+  schema.ReplicationReadinessEstimate.model_validate(ok_res)
+
+  low_res = readiness.build_watermark_readiness_from_counts(
+    ["beijing", "hangzhou"],
+    {"beijing": 1000, "hangzhou": 850},
+    watermark_at=watermark,
+    cutoff_buffer_seconds=10800,
+    target_percent=90.0,
+  )
+  assert low_res["readiness_percent"] == 85.0
+  assert low_res["compliant"] is False
+
+  unavail = readiness.build_watermark_readiness_from_counts(
+    ["beijing", "hangzhou"],
+    {"beijing": 1000},
+    watermark_at=None,
+    cutoff_buffer_seconds=10800,
+  )
+  assert unavail["available"] is False
+  assert unavail["readiness_percent"] is None
+
+
+@pytest.mark.asyncio
+async def test_replication_and_cluster_overviews_include_watermark_readiness(monkeypatch):
+  watermark = datetime(2026, 11, 30, 20, 0, tzinfo=timezone.utc)
+  bucket_readiness = readiness.build_watermark_readiness_from_counts(
+    ["beijing", "tianjin"],
+    {"beijing": 200, "tianjin": 190},
+    watermark_at=watermark,
+    cutoff_buffer_seconds=10800,
+  )
+  overall_readiness = readiness.build_watermark_readiness_from_counts(
+    ["beijing", "tianjin"],
+    {"beijing": 200, "tianjin": 190},
+    watermark_at=watermark,
+    cutoff_buffer_seconds=10800,
+  )
+
+  async def fake_readiness(server_names, bucket_names=None, **_kwargs):
+    assert sorted(server_names) == ["beijing", "tianjin"]
+    return {
+      "overall": overall_readiness,
+      "buckets": {name: bucket_readiness for name in (bucket_names or ["app-a"])},
+    }
+
+  monkeypatch.setattr(operations.readiness, "compute_watermark_readiness", fake_readiness)
+
+  servers = [
+    SimpleNamespace(id=ObjectId(), name="beijing", host="10.32.129.241", minio_port=9000, region=SimpleNamespace(name="beijing", shown_name="北京")),
+    SimpleNamespace(id=ObjectId(), name="tianjin", host="10.17.158.115", minio_port=9000, region=SimpleNamespace(name="tianjin", shown_name="天津")),
+  ]
+
+  async def read_servers():
+    return servers
+
+  async def read_apps():
+    return [SimpleNamespace(name="app-a", shown_name="应用A", enabled=True)]
+
+  async def read_metrics(source, _bucket, *, timeout):
+    target = "tianjin" if source == "beijing" else "beijing"
+    endpoint = "10.17.158.115:9000" if target == "tianjin" else "10.32.129.241:9000"
+    arn = f"arn:minio:replication::{target}:app-a"
+    return True, {
+      "replicationstats": {"currStats": {"Stats": {arn: {}}, "queued": {"curr": {"count": 0}}}},
+      "remoteTargets": [{"endpoint": endpoint, "arn": arn, "isOnline": True}],
+    }, "", 1.0
+
+  async def read_resync(*_a, **_kw):
+    return True, {"resyncInfo": {"target": []}}, "", 1.0
+
+  async def read_admin(_srv, *, timeout):
+    return True, {"info": {"buckets": {"count": 1}, "objects": {"count": 200}, "servers": []}}, "", 2.0
+
+  monkeypatch.setattr(operations.storage_crud, "read_minio_server_list", read_servers)
+  monkeypatch.setattr(operations.public_crud, "read_application_list", read_apps)
+  monkeypatch.setattr(operations.minio_op, "get_bucket_replication_metrics", read_metrics)
+  monkeypatch.setattr(operations.minio_op, "get_bucket_replication_resync_status", read_resync)
+  monkeypatch.setattr(operations.minio_op, "get_cluster_admin_info", read_admin)
+
+  repl = await operations.get_replication_overview()
+  assert repl["summary"]["readiness"]["readiness_percent"] == 95.0
+  assert repl["buckets"][0]["readiness"]["baseline_object_count"] == 200
+  bj_source = next(s for s in repl["buckets"][0]["sources"] if s["server"] == "beijing")
+  assert bj_source["targets"][0]["readiness_percent"] == 95.0
+  assert bj_source["targets"][0]["readiness_object_count"] == 190
+  schema.ReplicationOperationsResponse.model_validate(repl)
+
+  clusters = await operations.get_cluster_health_overview()
+  assert clusters["summary"]["readiness"]["readiness_percent"] == 95.0
+  tj_cluster = next(c for c in clusters["clusters"] if c["server"] == "tianjin")
+  assert tj_cluster["readiness_percent"] == 95.0
+  assert tj_cluster["readiness_compliant"] is True
+  schema.ClusterHealthResponse.model_validate(clusters)
+
+
+@pytest.mark.asyncio
+async def test_compute_watermark_readiness_queries_and_caches_inventory_counts(monkeypatch):
+  from src.modules.storage import model as storage_model
+
+  readiness._READINESS_CACHE["key"] = None
+  readiness._READINESS_CACHE["value"] = None
+
+  id_bj = ObjectId()
+  id_hz = ObjectId()
+  t_bj = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+  t_hz = datetime(2026, 12, 1, 3, 0, tzinfo=timezone.utc)
+
+  class _Query:
+    def __init__(self, rows):
+      self._rows = rows
+
+    async def to_list(self):
+      return self._rows
+
+  class _FakeCol:
+    def __init__(self):
+      self.calls = 0
+
+    async def count_documents(self, query, maxTimeMS=0):
+      self.calls += 1
+      assert maxTimeMS > 0
+      # Watermark should be min(fetched_at) - 3h = 2026-12-01 00:00Z
+      assert query["last_modified"]["$lte"] == datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+      sid = query["server_id"]
+      bucket = query.get("bucket")
+      if bucket is None:
+        return 100_050 if sid == str(id_bj) else 100_040
+      if bucket == "vs-pool-v1":
+        return 10 if sid == str(id_bj) else 0
+      if bucket == "one-v2":
+        return 40
+      return 0
+
+  fake_col = _FakeCol()
+  servers = [
+    SimpleNamespace(id=id_bj, name="beijing"),
+    SimpleNamespace(id=id_hz, name="hangzhou"),
+  ]
+  metas = [
+    SimpleNamespace(
+      server_id=str(id_bj),
+      generation="gen-bj",
+      fetched_at=t_bj,
+      buckets=[
+        {"name": "archive-big", "object_count": 100_000},
+        {"name": "one-v2", "object_count": 40},
+        {"name": "vs-pool-v1", "object_count": 10},
+      ],
+    ),
+    SimpleNamespace(
+      server_id=str(id_hz),
+      generation="gen-hz",
+      fetched_at=t_hz,
+      buckets=[
+        {"name": "archive-big", "object_count": 100_000},
+        {"name": "one-v2", "object_count": 40},
+      ],
+    ),
+  ]
+
+  monkeypatch.setattr(storage_model.MinioServer, "find_all", staticmethod(lambda: _Query(servers)))
+  monkeypatch.setattr(storage_model.ServerFileInventoryMeta, "find_all", staticmethod(lambda: _Query(metas)))
+  monkeypatch.setattr(storage_model.ServerFileNode, "get_motor_collection", staticmethod(lambda: fake_col))
+
+  first = await readiness.compute_watermark_readiness(
+    ["beijing", "hangzhou", "kunshan"],
+    ["archive-big", "one-v2"],
+    buffer_seconds=10800,
+    target_percent=90.0,
+  )
+  calls_after_first = fake_col.calls
+  assert calls_after_first > 0
+  # Region totals exclude non-managed vs-pool-v1 (bj: 100050-10=100040, hz: 100040-0=100040)
+  overall = first["overall"]
+  assert overall["available"] is True
+  assert overall["covered_region_count"] == 2
+  assert overall["expected_region_count"] == 3
+  assert overall["baseline_object_count"] == 100_040
+  assert overall["readiness_percent"] == 100.0
+  assert first["buckets"]["archive-big"]["baseline_object_count"] == 100_000
+  assert first["buckets"]["one-v2"]["baseline_object_count"] == 40
+
+  # Second call with same inventory generations hits cache with zero extra Mongo queries.
+  second = await readiness.compute_watermark_readiness(
+    ["beijing", "hangzhou", "kunshan"],
+    ["archive-big", "one-v2"],
+    buffer_seconds=10800,
+    target_percent=90.0,
+  )
+  assert fake_col.calls == calls_after_first
+  assert second == first

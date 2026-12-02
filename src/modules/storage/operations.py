@@ -14,7 +14,7 @@ from src.configs.consts import is_virtual_storage_bucket
 from src.core import audit, metrics as metrics_mod, minio_op
 from src.core.exception import CustomException, ErrorDesc
 from src.modules.public import crud as public_crud
-from src.modules.storage import crud as storage_crud
+from src.modules.storage import crud as storage_crud, readiness
 from src.modules.storage.model import StorageOperation
 from src.utils.helpers import utc_now
 from src.utils.logger import logger
@@ -399,6 +399,28 @@ async def get_cluster_health_overview(*, max_concurrency: int | None = None) -> 
     }
 
   clusters = await asyncio.gather(*(inspect(server) for server in servers))
+  readiness_bundle = await readiness.compute_watermark_readiness(
+    [item["server"] for item in clusters],
+  )
+  overall_readiness = readiness_bundle["overall"]
+  region_readiness = {
+    row["region"]: row for row in overall_readiness.get("regions") or []
+  }
+  for cluster in clusters:
+    row = region_readiness.get(cluster["server"])
+    if row and overall_readiness.get("available"):
+      cluster["readiness_percent"] = row["readiness_percent"]
+      cluster["readiness_compliant"] = row["compliant"]
+      cluster["readiness_object_count"] = row["object_count"]
+      cluster["readiness_baseline_count"] = overall_readiness.get("baseline_object_count")
+      cluster["readiness_watermark_at"] = overall_readiness.get("watermark_at")
+    else:
+      cluster["readiness_percent"] = None
+      cluster["readiness_compliant"] = None
+      cluster["readiness_object_count"] = None
+      cluster["readiness_baseline_count"] = None
+      cluster["readiness_watermark_at"] = overall_readiness.get("watermark_at")
+
   online = sum(item["status"] == "online" for item in clusters)
   degraded = sum(item["status"] == "degraded" for item in clusters)
   critical = sum(item["status"] == "critical" for item in clusters)
@@ -422,6 +444,7 @@ async def get_cluster_health_overview(*, max_concurrency: int | None = None) -> 
     "raw_used_bytes": sum(_as_int(item.get("raw_used_bytes")) for item in clusters),
     "logical_usage_bytes": sum(_as_int(item.get("logical_usage_bytes")) for item in clusters),
     "object_count": sum(_as_int(item.get("object_count")) for item in clusters),
+    "readiness": overall_readiness,
   }
   return {
     "generated_at": checked_at,
@@ -530,7 +553,13 @@ def parse_replication_source(
   rates = _rate_by_arn(replication_stats)
   resync_by_arn = resync_by_arn or {}
 
+  rate_threshold = max(float(settings.REPLICATION_ACTIVE_RATE_THRESHOLD_BPS), 0.0)
+  queued_count = _as_int(queue_current.get("count"))
+  source_failed_count = _as_int(failed_totals.get("count"))
+  source_recent_failed_count = _as_int(failed_recent.get("count"))
+
   mrf_failed = 0
+  mrf_dropped = 0
   retries_total = 0
   queue_stats = replication_stats.get("queueStats")
   if not isinstance(queue_stats, dict):
@@ -541,6 +570,7 @@ def parse_replication_source(
     mrf = node.get("mrfStats") if isinstance(node.get("mrfStats"), dict) else {}
     retries = node.get("retries") if isinstance(node.get("retries"), dict) else {}
     mrf_failed += _as_int(mrf.get("failedCount_last5min"))
+    mrf_dropped += _as_int(mrf.get("droppedCount_since_uptime"))
     retries_total += _as_int(retries.get("total"))
 
   targets: list[dict[str, Any]] = []
@@ -576,6 +606,7 @@ def parse_replication_source(
     }
     resync_status = str(resync.get("resync_status") or "unknown")
     current_rate = rates.get(arn, 0.0)
+    link_transfer_active = (queued_count > 0 and current_rate > 0) or current_rate >= rate_threshold
     target_reasons: list[dict[str, Any]] = []
     if not arn:
       target_reasons.append(_status_reason(
@@ -614,13 +645,43 @@ def parse_replication_source(
         ),
         severity="degraded",
       ))
-    if failed_count > 0 and resync_status != "completed":
+    target_mrf_dropped = mrf_dropped if (mrf_dropped > 0 and failed_count > 0 and resync_status != "completed") else 0
+    if target_mrf_dropped > 0:
       target_reasons.append(_status_reason(
-        "unresolved_historical_failures",
-        "历史复制失败尚无一次完整成功的补传作为已解决依据",
-        failed_count,
+        "mrf_objects_dropped",
+        "源站 MRF 补偿队列存在被丢弃对象，且尚无完整成功的补传记录",
+        target_mrf_dropped,
         severity="degraded",
       ))
+
+    has_real_degradation = bool(
+      recent_failed_count
+      or resync_status in ("partial", "failed")
+      or target_mrf_dropped > 0
+    )
+    if has_real_degradation:
+      historical_failure_state = "active_or_unresolved"
+    elif failed_count > 0 and resync_status == "completed":
+      historical_failure_state = "verified_by_resync"
+      target_reasons.append(_status_reason(
+        "historical_failures_verified_by_resync",
+        "存在历史复制失败，已有完整成功补传记录作为核验依据",
+        failed_count,
+        severity="info",
+      ))
+    elif failed_count > 0:
+      historical_failure_state = "historical_only"
+      target_reasons.append(_status_reason(
+        "historical_failures_unresynced",
+        "存在进程周期历史累计失败（近 1 小时无失败且 MRF 未丢弃；可按需执行补传核验）",
+        failed_count,
+        severity="info",
+      ))
+    elif resync_status == "completed":
+      historical_failure_state = "verified_by_resync"
+    else:
+      historical_failure_state = "none"
+
     if resync_status == "running":
       target_reasons.append(_status_reason(
         "resync_running",
@@ -628,10 +689,10 @@ def parse_replication_source(
         _as_int(resync.get("resync_object_count")),
         severity="syncing",
       ))
-    if current_rate > 0:
+    if link_transfer_active:
       target_reasons.append(_status_reason(
         "replication_transfer_active",
-        "复制链路当前有数据传输",
+        "复制链路当前有活跃数据传输",
         current_rate,
         severity="syncing",
       ))
@@ -639,16 +700,10 @@ def parse_replication_source(
       status = "critical"
     elif resync_status == "running":
       status = "syncing"
-    elif (
-      recent_failed_count
-      or resync_status in ("partial", "failed")
-      or (failed_count > 0 and resync_status != "completed")
-    ):
-      # Historical failure counters only become resolved evidence after a
-      # fully successful resync. MinIO deliberately does not reset totals.
+    elif has_real_degradation:
       status = "degraded"
     else:
-      status = "syncing" if rates.get(arn, 0) > 0 else "healthy"
+      status = "syncing" if link_transfer_active else "healthy"
     targets.append({
       "source": source,
       "target": target_name,
@@ -668,6 +723,8 @@ def parse_replication_source(
       "recent_failed_count": recent_failed_count,
       "recent_failed_bytes": _as_int(target_failed_recent.get("bytes")),
       "current_rate_bps": current_rate,
+      "historical_failure_state": historical_failure_state,
+      "mrf_dropped_count": target_mrf_dropped,
       **resync,
       "status_reasons": target_reasons,
     })
@@ -684,6 +741,8 @@ def parse_replication_source(
       "endpoint": endpoint,
       "status": "critical",
       "online": False,
+      "historical_failure_state": "none",
+      "mrf_dropped_count": 0,
       "status_reasons": [_status_reason(
         "replication_rule_missing",
         "目标方向缺少可用的复制规则",
@@ -697,13 +756,20 @@ def parse_replication_source(
     for item in remote_targets
     if isinstance(item, dict)
   )
-  queued_count = _as_int(queue_current.get("count"))
-  failed_count = _as_int(failed_totals.get("count"))
-  recent_failed_count = _as_int(failed_recent.get("count"))
+  failed_count = source_failed_count
+  recent_failed_count = source_recent_failed_count
   current_rate = sum(rates.values())
+  source_transfer_active = (queued_count > 0 and current_rate > 0) or current_rate >= rate_threshold
   critical_target_count = sum(item["status"] == "critical" for item in targets)
   degraded_target_count = sum(item["status"] == "degraded" for item in targets)
   syncing_target_count = sum(item["status"] == "syncing" for item in targets)
+  source_mrf_dropped_unresolved = bool(
+    mrf_dropped > 0
+    and any(
+      item.get("failed_count", 0) > 0 and item.get("resync_status") != "completed"
+      for item in targets
+    )
+  )
   source_reasons: list[dict[str, Any]] = []
   if critical_target_count:
     source_reasons.append(_status_reason(
@@ -733,6 +799,13 @@ def parse_replication_source(
       degraded_target_count,
       severity="degraded",
     ))
+  if source_mrf_dropped_unresolved:
+    source_reasons.append(_status_reason(
+      "mrf_objects_dropped",
+      "源站 MRF 补偿队列存在被丢弃对象，且尚无完整成功的补传记录",
+      mrf_dropped,
+      severity="degraded",
+    ))
   if queued_count:
     source_reasons.append(_status_reason(
       "replication_queue_pending",
@@ -740,10 +813,10 @@ def parse_replication_source(
       queued_count,
       severity="syncing",
     ))
-  if current_rate > 0:
+  if source_transfer_active:
     source_reasons.append(_status_reason(
       "replication_transfer_active",
-      "源站当前有复制流量",
+      "源站当前有活跃复制流量",
       current_rate,
       severity="syncing",
     ))
@@ -760,17 +833,24 @@ def parse_replication_source(
       "MinIO 报告过 MRF 补偿队列记录；该计数可能粘滞，仅供诊断",
       mrf_failed,
     ))
+  if failed_count > 0 and not recent_failed_count and not degraded_target_count and not source_mrf_dropped_unresolved:
+    if any(item.get("historical_failure_state") == "historical_only" for item in targets):
+      source_reasons.append(_status_reason(
+        "historical_failures_unresynced",
+        "存在进程周期历史累计失败（近 1 小时无失败，可按需补传核验）",
+        failed_count,
+        severity="info",
+      ))
   if critical_target_count:
     status = "critical"
   elif (
     actual_target_count != len(expected_targets)
     or recent_failed_count
     or degraded_target_count
+    or source_mrf_dropped_unresolved
   ):
     status = "degraded"
-  elif queued_count or current_rate > 0 or any(
-    item.get("status") == "syncing" for item in targets
-  ):
+  elif queued_count or source_transfer_active or syncing_target_count:
     status = "syncing"
   else:
     status = "healthy"
@@ -787,6 +867,7 @@ def parse_replication_source(
     "recent_failed_count": recent_failed_count,
     "recent_failed_bytes": _as_int(failed_recent.get("bytes")),
     "mrf_failed_last_5m": mrf_failed,
+    "mrf_dropped_since_uptime": mrf_dropped,
     "retries_total": retries_total,
     "current_rate_bps": current_rate,
     "expected_target_count": len(expected_targets),
@@ -903,6 +984,14 @@ async def get_replication_overview(
       resync_status_known=resync_success,
     )
 
+  all_readiness_buckets = sorted(set(app_names) | set(bucket_names))
+  readiness_bundle = await readiness.compute_watermark_readiness(
+    server_names,
+    all_readiness_buckets,
+  )
+  overall_readiness = readiness_bundle["overall"]
+  bucket_readiness_map = readiness_bundle["buckets"]
+
   buckets: list[dict[str, Any]] = []
   all_sources: list[dict[str, Any]] = []
   for bucket_name in bucket_names:
@@ -913,6 +1002,21 @@ async def get_replication_overview(
     sources = list(await asyncio.gather(*(
       inspect(bucket_name, source) for source in server_names
     )))
+    bucket_readiness = bucket_readiness_map.get(bucket_name)
+    bucket_region_map = {
+      row["region"]: row for row in (bucket_readiness or {}).get("regions") or []
+    }
+    bucket_baseline = (bucket_readiness or {}).get("baseline_object_count")
+    if bucket_readiness and bucket_readiness.get("available"):
+      for source_row in sources:
+        for target_row in source_row.get("targets") or []:
+          region_row = bucket_region_map.get(target_row.get("target"))
+          if region_row:
+            target_row["readiness_percent"] = region_row["readiness_percent"]
+            target_row["readiness_compliant"] = region_row["compliant"]
+            target_row["readiness_object_count"] = region_row["object_count"]
+            target_row["readiness_baseline_count"] = bucket_baseline
+
     all_sources.extend(sources)
     bucket_status = _worst_replication_status([item["status"] for item in sources])
     buckets.append({
@@ -921,6 +1025,7 @@ async def get_replication_overview(
       "status": bucket_status,
       "sources": sources,
       "status_reasons": _aggregate_source_status_reasons(sources),
+      "readiness": bucket_readiness,
     })
 
   all_targets = [target for source in all_sources for target in source.get("targets", []) if target.get("arn")]
@@ -967,6 +1072,7 @@ async def get_replication_overview(
     "mrf_failed_last_5m": sum(_as_int(item.get("mrf_failed_last_5m")) for item in all_sources),
     "current_rate_bps": sum(_as_float(item.get("current_rate_bps")) for item in all_sources),
     "status_reasons": summary_reasons,
+    "readiness": overall_readiness,
   }
   return {
     "generated_at": utc_now(),

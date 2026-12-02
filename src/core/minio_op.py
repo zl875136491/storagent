@@ -143,18 +143,12 @@ def _mc_error_message(items: list[dict[str, Any]], fallback: str) -> str:
   return fallback.strip() or "MinIO 命令执行失败"
 
 
-async def run_mc_json(
-  args: list[str],
+async def _exec_mc_json(
+  cmd: list[str],
   *,
-  timeout: float = 20.0,
-  record: bool = True,
-  allow_empty: bool = False,
-) -> tuple[bool, list[dict[str, Any]], str, float]:
-  """Run an mc command without a shell and parse its JSON-lines output."""
-  cmd = ["mc", *args]
-  if "--json" not in cmd:
-    cmd.append("--json")
-  command_text = shlex.join(cmd)
+  timeout: float,
+) -> tuple[bool, list[dict[str, Any]], str, float, str, str]:
+  """Run an ``mc --json`` command once and return parsed items plus raw output."""
   started = perf_counter()
   process = None
   try:
@@ -174,8 +168,7 @@ async def run_mc_json(
       stdout = stdout_bytes.decode("utf-8", errors="replace")
       stderr = stderr_bytes.decode("utf-8", errors="replace")
       elapsed_ms = (perf_counter() - started) * 1000
-      await create_shell_command_log(command_text, stdout, stderr or "command timed out")
-      return False, [], f"MinIO 命令超时（{timeout:g} 秒）", elapsed_ms
+      return False, [], f"MinIO 命令超时（{timeout:g} 秒）", elapsed_ms, stdout, stderr or "command timed out"
   except asyncio.CancelledError:
     if process is not None and process.returncode is None:
       process.kill()
@@ -183,8 +176,7 @@ async def run_mc_json(
     raise
   except Exception as e:
     elapsed_ms = (perf_counter() - started) * 1000
-    await create_shell_command_log(command_text, "", str(e))
-    return False, [], str(e), elapsed_ms
+    return False, [], str(e), elapsed_ms, "", str(e)
 
   stdout = stdout_bytes.decode("utf-8", errors="replace")
   stderr = stderr_bytes.decode("utf-8", errors="replace")
@@ -201,10 +193,36 @@ async def run_mc_json(
     if isinstance(item, dict):
       items.append(item)
   has_error = any(item.get("status") == "error" for item in items)
-  if record or process.returncode != 0 or has_error:
-    await create_shell_command_log(command_text, stdout, stderr)
   if process.returncode != 0 or has_error:
-    return False, items, _mc_error_message(items, stderr or stdout), elapsed_ms
+    return False, items, _mc_error_message(items, stderr or stdout), elapsed_ms, stdout, stderr
+  return True, items, "", elapsed_ms, stdout, stderr
+
+
+async def run_mc_json(
+  args: list[str],
+  *,
+  timeout: float = 20.0,
+  record: bool = True,
+  allow_empty: bool = False,
+) -> tuple[bool, list[dict[str, Any]], str, float]:
+  """Run an mc command without a shell and parse its JSON-lines output."""
+  is_alias_command = bool(args and args[0] == "alias")
+  if not is_alias_command:
+    await _refresh_mc_aliases_if_due()
+  cmd = ["mc", *args]
+  if "--json" not in cmd:
+    cmd.append("--json")
+  command_text = shlex.join(cmd)
+  ok, items, error, elapsed_ms, stdout, stderr = await _exec_mc_json(cmd, timeout=timeout)
+  if not ok and not is_alias_command and _looks_like_missing_mc_alias(f"{error}\n{stderr}\n{stdout}"):
+    await _refresh_mc_aliases_if_due(force=True)
+    ok, items, error, elapsed_ms, stdout, stderr = await _exec_mc_json(cmd, timeout=timeout)
+
+  has_error = any(item.get("status") == "error" for item in items)
+  if record or not ok or has_error:
+    await create_shell_command_log(command_text, stdout, stderr)
+  if not ok:
+    return False, items, error, elapsed_ms
   if not items:
     if allow_empty:
       return True, [], "", elapsed_ms
