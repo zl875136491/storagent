@@ -16,7 +16,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from src.configs.configs import settings
 from src.core import metrics
 from src.core.celery_client import broker_url, celery_app, result_backend
-from src.core.celery_routing import task_queue_name
+from src.core.celery_routing import expected_region_queues, fast_task_queue_name, task_queue_name
 from src.core.exception import CustomException, ErrorDesc
 from src.modules.celery import schema
 from src.utils.helpers import utc_now
@@ -479,6 +479,16 @@ def _queue_statuses(
   known = {*pending.keys(), *routing.keys()}
   if _expected_queue():
     known.add(_expected_queue())
+  try:
+    fast_q = fast_task_queue_name(
+      settings.REGION,
+      queue_prefix=settings.CELERY_TASK_QUEUE_PREFIX,
+      protocol_version=settings.CELERY_TASK_PROTOCOL_VERSION,
+    )
+    if any(worker.queue == fast_q for worker in workers):
+      known.add(fast_q)
+  except ValueError:
+    pass
   known.update(str(row.get("_id") or "") for row in queue_rows if str(row.get("_id") or "") and not str(row.get("_id")).endswith(".pidbox"))
   rows = []
   for name in sorted(known):
@@ -524,14 +534,14 @@ def _compatible_heartbeat_rows(
     if not worker or not region or not queue or not protocol:
       continue
     try:
-      expected_queue = task_queue_name(
+      valid_queues = set(expected_region_queues(
         region,
         queue_prefix=settings.CELERY_TASK_QUEUE_PREFIX,
         protocol_version=protocol,
-      )
+      ))
     except ValueError:
       continue
-    if queue != expected_queue:
+    if queue not in valid_queues:
       continue
     grouped[(region, queue, protocol)].append({
       **original,

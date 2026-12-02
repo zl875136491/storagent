@@ -1,6 +1,8 @@
 """Celery-backed full MinIO listing used to rebuild the server file index."""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import time
 from datetime import timedelta
 from typing import Any, Literal
@@ -91,6 +93,30 @@ async def try_acquire_lease(*, trigger: str, actor: str, task_id: str) -> bool:
   return bool(doc) and str(doc.get("status") or "") == "running"
 
 
+def _lease_renew_interval_seconds() -> float:
+  return max(min(_lock_ttl_seconds() / 6.0, 60.0), 1.0)
+
+
+async def renew_lease(*, task_id: str) -> bool:
+  """Extend the running inventory sync lease so long listings never overlap."""
+  now = utc_now()
+  expires = now + timedelta(seconds=_lock_ttl_seconds())
+  result = await FileInventorySyncLease.get_motor_collection().update_one(
+    {"region": _region(), "task_id": task_id, "status": "running"},
+    {"$set": {"expires_at": expires, "updated_at": now}},
+  )
+  return bool(getattr(result, "modified_count", 0) or getattr(result, "matched_count", 0))
+
+
+async def _lease_heartbeat_loop(*, task_id: str, interval: float) -> None:
+  while True:
+    await asyncio.sleep(interval)
+    try:
+      await renew_lease(task_id=task_id)
+    except Exception as exc:
+      logger.debug("文件索引同步租约续期跳过 task_id={} err={}", task_id, type(exc).__name__)
+
+
 async def release_lease(*, task_id: str, last_status: str) -> None:
   now = utc_now()
   await FileInventorySyncLease.get_motor_collection().update_one(
@@ -165,6 +191,9 @@ async def sync_file_inventory_once(
     return {"status": "skipped", "reason": "already-running", "trigger": trigger, "region": region}
 
   last_status = "failed"
+  heartbeat_task = asyncio.create_task(
+    _lease_heartbeat_loop(task_id=task_id, interval=_lease_renew_interval_seconds()),
+  )
   try:
     servers = await storage_crud.read_minio_server_list()
     if not servers:
@@ -197,4 +226,7 @@ async def sync_file_inventory_once(
       "servers": rows,
     }
   finally:
+    heartbeat_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+      await heartbeat_task
     await release_lease(task_id=task_id, last_status=last_status)

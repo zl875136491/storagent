@@ -474,3 +474,44 @@ async def test_run_registered_task_dispatches_manual_inventory(monkeypatch):
   assert result.task_id == "task-manual-1"
   assert result.status == "queued"
   assert result.display_name == "文件索引同步"
+
+
+def test_fast_and_heavy_region_workers_are_both_recognized(monkeypatch):
+  monkeypatch.setattr(service.settings, "REGION", "beijing")
+  monkeypatch.setattr(service.settings, "CELERY_TASK_QUEUE_PREFIX", "storagent")
+  monkeypatch.setattr(service.settings, "CELERY_TASK_PROTOCOL_VERSION", 2)
+  monkeypatch.setattr(service.settings, "CELERY_WORKER_STALE_AFTER_SECONDS", 90)
+  now = service.utc_now()
+  rows = [
+    {
+      "worker": "storagent-beijing@host",
+      "region": "beijing",
+      "queue": "storagent.beijing.v2",
+      "task_protocol": "2",
+      "status": "online",
+      "last_seen": now,
+    },
+    {
+      "worker": "storagent-beijing-fast@host",
+      "region": "beijing",
+      "queue": "storagent.beijing.fast.v2",
+      "task_protocol": "2",
+      "status": "online",
+      "last_seen": now,
+    },
+  ]
+
+  compatible = service._compatible_heartbeat_rows(rows)
+  assert [row["worker"] for row in compatible] == [
+    "storagent-beijing-fast@host",
+    "storagent-beijing@host",
+  ]
+  workers = [
+    service.schema.CeleryWorkerStatus(name="storagent-beijing@host", status="online", queue="storagent.beijing.v2"),
+    service.schema.CeleryWorkerStatus(name="storagent-beijing-fast@host", status="online", queue="storagent.beijing.fast.v2"),
+  ]
+  queues = service._queue_statuses([], [], [], workers)
+  assert [(q.name, q.worker_count) for q in queues] == [
+    ("storagent.beijing.fast.v2", 1),
+    ("storagent.beijing.v2", 1),
+  ]

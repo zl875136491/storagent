@@ -264,3 +264,26 @@ async def test_resolve_home_base_url_uses_authority_minio_server_without_vs_env(
   assert resolved == "http://10.41.102.223:6783"
   reset_settings_cache()
 
+
+def test_enqueue_scan_routes_embedded_mode_to_fast_main_queue(monkeypatch):
+  from src.configs.configs import settings as main_settings
+  from src.core import celery_client
+  from src.virtual_storage.workers import queue as vs_queue
+
+  sent: list[tuple[str, dict]] = []
+  monkeypatch.setenv("REGION", "beijing")
+  monkeypatch.delenv("VS_REGION", raising=False)
+  monkeypatch.setattr(main_settings, "REGION", "beijing")
+  monkeypatch.setattr(main_settings, "CELERY_ENABLED", True)
+  set_embedded_mode(True)
+  reset_settings_cache()
+
+  def fake_dispatch(name: str, **kwargs):
+    sent.append((name, kwargs))
+    return "task-vs-1"
+
+  monkeypatch.setattr(celery_client, "dispatch_task", fake_dispatch)
+  vs_queue.enqueue_scan()
+  assert sent == [("storagent.virtual_storage.scan", {"expires": 15.0})]
+  reset_settings_cache()
+

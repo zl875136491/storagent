@@ -120,3 +120,42 @@ async def test_bootstrap_skips_existing_index(monkeypatch):
 
   result = await inventory_sync.sync_file_inventory_once(trigger="bootstrap", task_id="b1")
   assert result["servers"][0]["reason"] == "already-indexed"
+
+
+@pytest.mark.asyncio
+async def test_long_inventory_sync_renews_lease_and_stops_cleanly(monkeypatch):
+  import asyncio
+
+  events: list[str] = []
+
+  async def acquire(**_kwargs):
+    events.append("acquire")
+    return True
+
+  async def renew(*, task_id: str):
+    events.append(f"renew:{task_id}")
+    return True
+
+  async def release(*, task_id: str, last_status: str):
+    events.append(f"release:{task_id}:{last_status}")
+
+  async def servers():
+    return [_Server("minio-a")]
+
+  async def slow_sync(_server):
+    await asyncio.sleep(0.05)
+    return SimpleNamespace(object_count=5, total_size=50)
+
+  monkeypatch.setattr(inventory_sync, "try_acquire_lease", acquire)
+  monkeypatch.setattr(inventory_sync, "renew_lease", renew)
+  monkeypatch.setattr(inventory_sync, "release_lease", release)
+  monkeypatch.setattr(inventory_sync, "_lease_renew_interval_seconds", lambda: 0.01)
+  monkeypatch.setattr(inventory_sync.storage_crud, "read_minio_server_list", servers)
+  monkeypatch.setattr(inventory_sync.inventory, "_read_meta", lambda _sid: asyncio.sleep(0, result=None))
+  monkeypatch.setattr(inventory_sync.inventory, "_sync_from_minio", slow_sync)
+
+  result = await inventory_sync.sync_file_inventory_once(trigger="manual", task_id="long-1")
+  assert result["status"] == "succeeded"
+  assert any(item == "renew:long-1" for item in events)
+  assert events[0] == "acquire"
+  assert events[-1] == "release:long-1:succeeded"

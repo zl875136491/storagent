@@ -16,6 +16,14 @@ _VERSION_RE = re.compile(r"^[1-9][0-9]{0,7}$")
 HEADER_ORIGIN_REGION = "storagent-origin-region"
 HEADER_TASK_PROTOCOL = "storagent-task-protocol"
 
+FAST_TASK_NAMES = frozenset({
+  "storagent.virtual_storage.scan",
+  "storagent.maintenance.recover_queued_tasks",
+  "storagent.audit.persist",
+  "storagent.auth.cleanup_expired_tokens",
+  "storagent.storage.monitor_cluster_health",
+})
+
 
 class TaskEnvelopeError(RuntimeError):
   """A worker received a task that does not belong to its task protocol."""
@@ -57,6 +65,55 @@ def task_queue_name(
     normalize_region(region),
     "v" + normalize_protocol_version(protocol_version),
   ))
+
+
+def fast_task_queue_name(
+  region: str,
+  *,
+  queue_prefix: str = "storagent",
+  protocol_version: str | int = "2",
+) -> str:
+  """Build the isolated fast-lane queue for latency-sensitive short tasks."""
+  return ".".join((
+    normalize_queue_prefix(queue_prefix),
+    normalize_region(region),
+    "fast",
+    "v" + normalize_protocol_version(protocol_version),
+  ))
+
+
+def expected_region_queues(
+  region: str,
+  *,
+  queue_prefix: str = "storagent",
+  protocol_version: str | int = "2",
+) -> tuple[str, str]:
+  """Return both heavy and fast queue names belonging to one Region/protocol."""
+  return (
+    task_queue_name(region, queue_prefix=queue_prefix, protocol_version=protocol_version),
+    fast_task_queue_name(region, queue_prefix=queue_prefix, protocol_version=protocol_version),
+  )
+
+
+def task_queue_for_task(
+  task_name: str,
+  region: str,
+  *,
+  queue_prefix: str = "storagent",
+  protocol_version: str | int = "2",
+) -> str:
+  """Route latency-sensitive tasks to the fast queue and heavy jobs to main."""
+  if str(task_name or "") in FAST_TASK_NAMES:
+    return fast_task_queue_name(
+      region,
+      queue_prefix=queue_prefix,
+      protocol_version=protocol_version,
+    )
+  return task_queue_name(
+    region,
+    queue_prefix=queue_prefix,
+    protocol_version=protocol_version,
+  )
 
 
 def task_headers(

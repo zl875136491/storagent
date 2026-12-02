@@ -7,7 +7,7 @@ from urllib.parse import quote_plus
 from celery import Celery
 
 from src.configs.configs import settings
-from src.core.celery_routing import task_headers, task_queue_name
+from src.core.celery_routing import task_headers, task_queue_for_task, task_queue_name
 from src.utils.logger import logger
 
 
@@ -74,7 +74,8 @@ def dispatch_task(
   if not settings.CELERY_ENABLED:
     return None
   region = origin_region or settings.REGION
-  queue = task_queue_name(
+  queue = task_queue_for_task(
+    name,
     region,
     queue_prefix=settings.CELERY_TASK_QUEUE_PREFIX,
     protocol_version=settings.CELERY_TASK_PROTOCOL_VERSION,

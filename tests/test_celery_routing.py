@@ -8,7 +8,10 @@ from src.core.celery_routing import (
   HEADER_ORIGIN_REGION,
   HEADER_TASK_PROTOCOL,
   TaskEnvelopeError,
+  expected_region_queues,
+  fast_task_queue_name,
   task_headers,
+  task_queue_for_task,
   task_queue_name,
   validate_task_headers,
 )
@@ -78,3 +81,35 @@ def test_dispatch_task_routes_to_origin_region_queue(monkeypatch):
       HEADER_TASK_PROTOCOL: "2",
     },
   }
+
+
+def test_fast_tasks_route_to_region_fast_queue(monkeypatch):
+  sent: dict = {}
+
+  class FakeApp:
+    def send_task(self, name, **kwargs):
+      sent["name"] = name
+      sent.update(kwargs)
+      return SimpleNamespace(id="celery-fast-1")
+
+  assert fast_task_queue_name("Beijing", queue_prefix="storagent", protocol_version=2) == (
+    "storagent.beijing.fast.v2"
+  )
+  assert expected_region_queues("Beijing", queue_prefix="storagent", protocol_version=2) == (
+    "storagent.beijing.v2",
+    "storagent.beijing.fast.v2",
+  )
+  assert task_queue_for_task("storagent.virtual_storage.scan", "Beijing") == "storagent.beijing.fast.v2"
+  assert task_queue_for_task("storagent.storage.sync_file_inventory", "Beijing") == "storagent.beijing.v2"
+
+  monkeypatch.setattr(celery_client.settings, "CELERY_ENABLED", True)
+  monkeypatch.setattr(celery_client.settings, "REGION", "beijing")
+  monkeypatch.setattr(celery_client.settings, "CELERY_TASK_QUEUE_PREFIX", "storagent")
+  monkeypatch.setattr(celery_client.settings, "CELERY_TASK_PROTOCOL_VERSION", 2)
+  monkeypatch.setattr(celery_client, "celery_app", FakeApp())
+
+  task_id = celery_client.dispatch_task("storagent.virtual_storage.scan", expires=15.0)
+  assert task_id == "celery-fast-1"
+  assert sent["queue"] == "storagent.beijing.fast.v2"
+  assert sent["routing_key"] == "storagent.beijing.fast.v2"
+  assert sent["expires"] == 15.0
