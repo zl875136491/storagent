@@ -296,6 +296,46 @@ class RegionCapacitySnapshot(Document):
       IndexModel([("region", 1), ("sample_day", 1)], unique=True),
       IndexModel([("captured_at", -1)]),
     ]
+
+
+class ReplicationConvergenceSample(Document):
+  """Directed end-to-end replication probe measurement per source->target pair."""
+  probe_id: str
+  source_region: str
+  target_region: str
+  bucket: str
+  object_key: str
+  version_id: str = ""
+  payload_bytes: int = Field(default=1024, ge=1)
+  status: Literal["succeeded", "timeout", "error"] = "succeeded"
+  latency_ms: float | None = None
+  error: str = ""
+  probed_at: datetime = Field(default_factory=utc_now)
+  expires_at: datetime = Field(default_factory=lambda: utc_now() + timedelta(days=7))
+
+  class Settings:
+    name = "replication_convergence_sample"
+    indexes = [
+      IndexModel([("source_region", 1), ("probed_at", -1)]),
+      IndexModel([("source_region", 1), ("target_region", 1), ("probed_at", -1)]),
+      IndexModel(["expires_at"], expireAfterSeconds=0),
+    ]
+
+
+class ReplicationConvergenceSnapshot(Document):
+  """Pre-aggregated window P50/P90 replication convergence rows per source region."""
+  source_region: str
+  probe_bucket: str = "storagent-repl-probe"
+  payload_bytes: int = 1024
+  updated_at: datetime = Field(default_factory=utc_now)
+  windows: dict[str, Any] = Field(default_factory=dict)
+
+  class Settings:
+    name = "replication_convergence_snapshot"
+    indexes = [
+      IndexModel([("source_region", 1)], unique=True),
+      IndexModel([("updated_at", -1)]),
+    ]
   
 
 

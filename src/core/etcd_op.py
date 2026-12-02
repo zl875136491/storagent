@@ -20,6 +20,7 @@ _WATCH_IGNORED_PREFIXES = (
   f"{ETCD_PREFIX}quota/",
   f"{ETCD_PREFIX}capacity_planning",
   f"{ETCD_PREFIX}object_archive_policy",
+  f"{ETCD_PREFIX}replication_convergence/",
 )
 _WATCH_CHECK_INTERVAL = 10.0
 _WATCH_OPERATION_TIMEOUT = 45.0

@@ -22,6 +22,7 @@ FAST_TASK_NAMES = frozenset({
   "storagent.audit.persist",
   "storagent.auth.cleanup_expired_tokens",
   "storagent.storage.monitor_cluster_health",
+  "storagent.storage.probe_replication_convergence",
 })
 
 

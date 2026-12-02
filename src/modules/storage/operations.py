@@ -14,7 +14,7 @@ from src.configs.consts import is_virtual_storage_bucket
 from src.core import audit, metrics as metrics_mod, minio_op
 from src.core.exception import CustomException, ErrorDesc
 from src.modules.public import crud as public_crud
-from src.modules.storage import crud as storage_crud, readiness
+from src.modules.storage import convergence, crud as storage_crud, readiness
 from src.modules.storage.model import StorageOperation
 from src.utils.helpers import utc_now
 from src.utils.logger import logger
@@ -985,12 +985,25 @@ async def get_replication_overview(
     )
 
   all_readiness_buckets = sorted(set(app_names) | set(bucket_names))
-  readiness_bundle = await readiness.compute_watermark_readiness(
-    server_names,
-    all_readiness_buckets,
+  readiness_bundle, convergence_overview = await asyncio.gather(
+    readiness.compute_watermark_readiness(
+      server_names,
+      all_readiness_buckets,
+    ),
+    convergence.get_replication_convergence_overview(server_names),
   )
   overall_readiness = readiness_bundle["overall"]
   bucket_readiness_map = readiness_bundle["buckets"]
+
+  pair_convergence_map: dict[tuple[str, str], dict[str, Any]] = {}
+  windows = (convergence_overview or {}).get("windows") or {}
+  for row in windows.get("24h") or []:
+    key = (str(row.get("source") or "").lower(), str(row.get("target") or "").lower())
+    pair_convergence_map[key] = row
+  for row in windows.get("1h") or []:
+    if int(row.get("sample_count") or 0) > 0:
+      key = (str(row.get("source") or "").lower(), str(row.get("target") or "").lower())
+      pair_convergence_map[key] = row
 
   buckets: list[dict[str, Any]] = []
   all_sources: list[dict[str, Any]] = []
@@ -1007,15 +1020,25 @@ async def get_replication_overview(
       row["region"]: row for row in (bucket_readiness or {}).get("regions") or []
     }
     bucket_baseline = (bucket_readiness or {}).get("baseline_object_count")
-    if bucket_readiness and bucket_readiness.get("available"):
-      for source_row in sources:
-        for target_row in source_row.get("targets") or []:
-          region_row = bucket_region_map.get(target_row.get("target"))
+    for source_row in sources:
+      src_key = str(source_row.get("server") or "").lower()
+      for target_row in source_row.get("targets") or []:
+        tgt_name = target_row.get("target")
+        if bucket_readiness and bucket_readiness.get("available"):
+          region_row = bucket_region_map.get(tgt_name)
           if region_row:
             target_row["readiness_percent"] = region_row["readiness_percent"]
             target_row["readiness_compliant"] = region_row["compliant"]
             target_row["readiness_object_count"] = region_row["object_count"]
             target_row["readiness_baseline_count"] = bucket_baseline
+        conv_row = pair_convergence_map.get((src_key, str(tgt_name or "").lower()))
+        if conv_row is not None:
+          target_row["convergence_p90_ms"] = conv_row.get("p90_ms")
+          target_row["convergence_p50_ms"] = conv_row.get("p50_ms")
+          target_row["convergence_sample_count"] = int(conv_row.get("sample_count") or 0)
+          target_row["convergence_success_count"] = int(conv_row.get("success_count") or 0)
+          target_row["convergence_timeout_count"] = int(conv_row.get("timeout_count") or 0)
+          target_row["convergence_status"] = str(conv_row.get("status") or "unknown")
 
     all_sources.extend(sources)
     bucket_status = _worst_replication_status([item["status"] for item in sources])
@@ -1073,6 +1096,7 @@ async def get_replication_overview(
     "current_rate_bps": sum(_as_float(item.get("current_rate_bps")) for item in all_sources),
     "status_reasons": summary_reasons,
     "readiness": overall_readiness,
+    "convergence": convergence_overview,
   }
   return {
     "generated_at": utc_now(),
@@ -1094,8 +1118,9 @@ async def get_unmanaged_bucket_overview() -> dict[str, Any]:
     ownership_available = False
     ownership_error = "应用权威归属暂不可读取，禁止对未知存储桶执行清理"
     logger.warning("未纳管桶归属校验无法读取 Etcd: {}", error)
-  system_buckets = {settings.OBJECT_ARCHIVE_BUCKET.strip()}
-  system_buckets.discard("")
+  archive_bucket = settings.OBJECT_ARCHIVE_BUCKET.strip()
+  probe_bucket = settings.REPLICATION_PROBE_BUCKET.strip()
+  system_buckets = {name for name in (archive_bucket, probe_bucket) if name}
   semaphore = asyncio.Semaphore(5)
 
   async def inspect(server: str):
@@ -1127,9 +1152,9 @@ async def get_unmanaged_bucket_overview() -> dict[str, Any]:
     if bucket_name in system_buckets:
       kind = "system"
       app_name = ""
-      shown_name = "过期对象归档"
+      shown_name = "复制收敛探针" if bucket_name == probe_bucket else "过期对象归档"
       ownership_source = "system"
-      ownership_reason = "系统保留归档桶"
+      ownership_reason = "系统复制收敛探针桶" if bucket_name == probe_bucket else "系统保留归档桶"
     elif not ownership_available:
       kind = "needs_review"
       app_name = ""

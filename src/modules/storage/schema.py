@@ -176,6 +176,48 @@ ReplicationResyncStatus = Literal[
 HistoricalFailureState = Literal[
   "none", "historical_only", "verified_by_resync", "active_or_unresolved"
 ]
+ConvergencePairStatus = Literal[
+  "healthy", "degraded", "critical", "timeout", "unknown"
+]
+
+
+class ConvergenceWindowPairMetric(BaseModel):
+  source: str
+  target: str
+  p50_ms: float | None = None
+  p90_ms: float | None = None
+  p99_ms: float | None = None
+  max_ms: float | None = None
+  sample_count: int = 0
+  success_count: int = 0
+  timeout_count: int = 0
+  error_count: int = 0
+  success_rate: float | None = None
+  last_probe_at: datetime | None = None
+  last_latency_ms: float | None = None
+  last_status: str = "unknown"
+  status: ConvergencePairStatus = "unknown"
+  message: str = ""
+
+
+class ReplicationConvergenceSummary(BaseModel):
+  enabled: bool = True
+  available: bool = False
+  method: str = "canary_probe"
+  probe_bucket: str = "storagent-repl-probe"
+  payload_bytes: int = 1024
+  interval_seconds: float = 60.0
+  poll_timeout_seconds: float = 15.0
+  warning_ms: float = 2000.0
+  critical_ms: float = 10000.0
+  generated_at: datetime | None = None
+  regions: list[str] = Field(default_factory=list)
+  windows: dict[str, list[ConvergenceWindowPairMetric]] = Field(default_factory=dict)
+  worst_pair_1h: str = ""
+  worst_p90_1h_ms: float | None = None
+  worst_pair_24h: str = ""
+  worst_p90_24h_ms: float | None = None
+  message: str = ""
 
 
 class ReplicationReadinessBucketRegion(BaseModel):
@@ -233,6 +275,12 @@ class ReplicationTargetMetric(BaseModel):
   readiness_compliant: bool | None = None
   readiness_object_count: int | None = None
   readiness_baseline_count: int | None = None
+  convergence_p90_ms: float | None = None
+  convergence_p50_ms: float | None = None
+  convergence_sample_count: int = 0
+  convergence_success_count: int = 0
+  convergence_timeout_count: int = 0
+  convergence_status: ConvergencePairStatus = "unknown"
   resync_status: ReplicationResyncStatus = "idle"
   resync_reset_id: str = ""
   resync_started_at: datetime | None = None
@@ -295,6 +343,7 @@ class ReplicationOperationsSummary(BaseModel):
   current_rate_bps: float = 0
   status_reasons: list[ReplicationStatusReason] = Field(default_factory=list)
   readiness: ReplicationReadinessEstimate | None = None
+  convergence: ReplicationConvergenceSummary | None = None
 
 
 class ReplicationOperationsResponse(BaseModel):

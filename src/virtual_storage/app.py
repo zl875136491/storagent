@@ -38,6 +38,16 @@ def _is_vs_region_configured() -> bool:
   return bool(region and region != "undefined")
 
 
+def _is_embedded_vs_enabled() -> bool:
+  raw_enabled = os.getenv("VS_ENABLED", "true").strip().lower()
+  if raw_enabled in {"0", "false", "no", "off"}:
+    return False
+  # External standalone Virtual Storage configured via bridge URL owns the VS database.
+  if os.getenv("VS_INTERNAL_BASE_URL", "").strip():
+    return False
+  return True
+
+
 async def startup_virtual_storage(app: FastAPI, *, embedded: bool = False) -> None:
   set_embedded_mode(embedded)
   app.state.gateway = getattr(app.state, "gateway", None) or shared_gateway()
@@ -46,6 +56,9 @@ async def startup_virtual_storage(app: FastAPI, *, embedded: bool = False) -> No
     app.state.session_subjects = shared_session_subjects()
   if embedded and not _is_vs_region_configured():
     logger.info("REGION 未配置，跳过虚拟存储子系统初始化")
+    return
+  if embedded and not _is_embedded_vs_enabled():
+    logger.info("虚拟存储已由外部入口接管或显式关闭，跳过内嵌虚拟存储初始化")
     return
   await init_virtual_storage_db()
   settings = get_settings()

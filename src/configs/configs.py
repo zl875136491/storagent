@@ -176,6 +176,16 @@ class Settings(BaseSettings):
   REPLICATION_ACTIVE_RATE_THRESHOLD_BPS: float = 10240.0
   REPLICATION_READINESS_TARGET_PERCENT: float = 90.0
   REPLICATION_WATERMARK_BUFFER_SECONDS: int = 10800
+  # Periodic canary probe measuring directed end-to-end replication P90 latency.
+  REPLICATION_CONVERGENCE_ENABLED: bool = True
+  REPLICATION_PROBE_BUCKET: str = "storagent-repl-probe"
+  REPLICATION_PROBE_OBJECT_BYTES: int = 1024
+  REPLICATION_PROBE_INTERVAL_SECONDS: float = 60.0
+  REPLICATION_PROBE_POLL_TIMEOUT_SECONDS: float = 15.0
+  REPLICATION_PROBE_RETENTION_DAYS: int = 7
+  REPLICATION_PROBE_NONCURRENT_DAYS: int = 1
+  REPLICATION_CONVERGENCE_WARNING_MS: float = 2000.0
+  REPLICATION_CONVERGENCE_CRITICAL_MS: float = 10000.0
 
   # Storage operations and cluster self-healing
   # Object-index listing is a Celery job, not a details-page refresh.
@@ -344,6 +354,18 @@ class Settings(BaseSettings):
       errors.append("APPLICATION_QUOTA_AGGREGATE_BATCH_SIZE 必须在 1 到 1000 之间")
     if self.CAPACITY_SNAPSHOT_MAX_CONCURRENCY < 1 or self.CAPACITY_SNAPSHOT_MAX_CONCURRENCY > 20:
       errors.append("CAPACITY_SNAPSHOT_MAX_CONCURRENCY 必须在 1 到 20 之间")
+    if self.REPLICATION_CONVERGENCE_ENABLED:
+      probe_bucket = self.REPLICATION_PROBE_BUCKET.strip()
+      if not probe_bucket:
+        errors.append("REPLICATION_PROBE_BUCKET 不能为空")
+      elif probe_bucket != probe_bucket.lower() or not _MINIO_BUCKET_RE.fullmatch(probe_bucket) or ".." in probe_bucket:
+        errors.append("REPLICATION_PROBE_BUCKET 必须是合法的小写 MinIO 存储桶名称")
+      if self.REPLICATION_PROBE_OBJECT_BYTES < 128 or self.REPLICATION_PROBE_OBJECT_BYTES > 10 * 1024 ** 2:
+        errors.append("REPLICATION_PROBE_OBJECT_BYTES 必须在 128B 到 10MiB 之间")
+      if self.REPLICATION_PROBE_POLL_TIMEOUT_SECONDS < 3.0:
+        errors.append("REPLICATION_PROBE_POLL_TIMEOUT_SECONDS 不能小于 3 秒")
+      if self.REPLICATION_PROBE_RETENTION_DAYS < 1 or self.REPLICATION_PROBE_NONCURRENT_DAYS < 1:
+        errors.append("REPLICATION_PROBE 保留天数必须大于 0")
 
     weak_secrets = {
       "",

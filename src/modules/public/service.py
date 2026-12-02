@@ -129,6 +129,11 @@ async def _validate_application_name(name: str) -> None:
       ErrorDesc.INVALID_PARAMS,
       "应用别名与系统归档存储桶保留名称冲突",
     )
+  if name.strip().lower() == settings.REPLICATION_PROBE_BUCKET.strip().lower():
+    raise CustomException(
+      ErrorDesc.INVALID_PARAMS,
+      "应用别名与复制收敛探针存储桶保留名称冲突",
+    )
   if is_virtual_storage_bucket(name):
     raise CustomException(
       ErrorDesc.INVALID_PARAMS,
