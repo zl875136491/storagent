@@ -111,3 +111,40 @@ async def test_stream_download_omits_zero_length_for_minio(monkeypatch):
 
   assert payload == b"demo-content"
   assert client.calls == [(("demo-app", "images/0eva.jpeg"), {"offset": 0})]
+
+
+@pytest.mark.asyncio
+async def test_stat_object_local_recovers_after_transient_miss(monkeypatch):
+  from src.core.exception import CustomException, ErrorDesc
+  from src.modules.files import locate as files_locate
+
+  server = type("Server", (), {"name": "tianjin"})()
+  stat = type("Stat", (), {"size": 42})()
+  calls = iter([None, stat])
+
+  async def read_local(_region):
+    return server
+
+  async def fake_stat(_srv, _bucket, _key):
+    return next(calls, None)
+
+  async def fake_raise_if_not_found(*_args, **_kwargs):
+    return None
+
+  monkeypatch.setattr(files_locate.storage_crud, "read_minio_server_by_region_name", read_local)
+  monkeypatch.setattr(files_locate, "_stat_on_server", fake_stat)
+  monkeypatch.setattr(files_locate, "raise_if_not_found_local", fake_raise_if_not_found)
+
+  got_stat, got_server = await files_locate.stat_object_local("test-app", "obj-1")
+  assert got_stat is stat
+  assert got_server is server
+
+  calls_missing = iter([None, None])
+  monkeypatch.setattr(files_locate, "_stat_on_server", lambda *_a: _async_val(next(calls_missing, None)))
+  with pytest.raises(CustomException) as exc_info:
+    await files_locate.stat_object_local("test-app", "obj-1")
+  assert exc_info.value.code == ErrorDesc.OBJECT_NOT_FOUND.code
+
+
+async def _async_val(val):
+  return val

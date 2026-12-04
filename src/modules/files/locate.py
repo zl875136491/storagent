@@ -180,6 +180,15 @@ async def stat_object_local(app_name: str, object_key: str):
   stat = await _stat_on_server(local_server, bucket, key)
   if stat is None:
     await raise_if_not_found_local(app_name, key)
-    return None
+    # Re-stat once when locate confirms the object arrived on this region
+    # between our initial stat and the multi-region lookup.
+    stat = await _stat_on_server(local_server, bucket, key)
+    if stat is None:
+      raise CustomException(ErrorDesc.OBJECT_NOT_FOUND, {
+        "bucket": bucket,
+        "object_key": key,
+        "current_region": settings.REGION,
+        "available_at": [],
+      })
 
   return stat, local_server

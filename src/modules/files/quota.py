@@ -800,12 +800,16 @@ async def reconcile_usage_aggregate(
       legacy_reserved_bytes, legacy_reservation_count = _legacy_reserved_totals(
         legacy_state
       )
+      compact_drift: dict[str, int] = {}
       compact_cleaned = await _cleanup_expired_compact_sessions_locked(
         app_name,
         client,
         max_reclaim=None,
         cleanup_finalized_orphans=True,
+        drift_out=compact_drift,
       )
+      drift_bytes = int(compact_drift.get("bytes", 0))
+      drift_count = int(compact_drift.get("count", 0))
       key = _admission_state_key(app_name)
       for attempt in range(etcd_op.CAS_MAX_RETRIES):
         state, revision = await _read_admission_state(app_name, client)
@@ -835,14 +839,18 @@ async def reconcile_usage_aggregate(
           )
           updated["legacy_reserved_bytes"] = legacy_reserved_bytes
           updated["legacy_reservation_count"] = legacy_reservation_count
-          updated["reserved_bytes"] = (
-            legacy_reserved_bytes
-            + max(int(updated.get("compact_reserved_bytes") or 0), 0)
+          reconciled_compact_bytes = max(
+            int(updated.get("compact_reserved_bytes") or 0) - drift_bytes,
+            0,
           )
-          updated["reservation_count"] = (
-            legacy_reservation_count
-            + max(int(updated.get("compact_reservation_count") or 0), 0)
+          reconciled_compact_count = max(
+            int(updated.get("compact_reservation_count") or 0) - drift_count,
+            0,
           )
+          updated["compact_reserved_bytes"] = reconciled_compact_bytes
+          updated["compact_reservation_count"] = reconciled_compact_count
+          updated["reserved_bytes"] = legacy_reserved_bytes + reconciled_compact_bytes
+          updated["reservation_count"] = legacy_reservation_count + reconciled_compact_count
           updated["legacy_snapshot_at"] = utc_now().isoformat()
         updated = _normalize_admission_state(updated)
         if await _cas_put_many(client, [(key, updated, revision, None)]):
@@ -1216,6 +1224,7 @@ async def _cleanup_expired_compact_sessions_locked(
   *,
   max_reclaim: int | None = None,
   cleanup_finalized_orphans: bool = True,
+  drift_out: dict[str, int] | None = None,
 ) -> int:
   """Abort and remove expired compact sessions via bounded Etcd range pages.
 
@@ -1223,39 +1232,106 @@ async def _cleanup_expired_compact_sessions_locked(
   only runs when the active reservation counter is at the cap, uses a bounded
   page scan + ``max_reclaim`` budget so it never exceeds gRPC message limits or
   stalls HTTP callers, while background reconciliation sweeps the full prefix
-  including expired finalized orphans that lacked an Etcd lease.
+  including expired finalized orphans that lacked an Etcd lease and measures
+  snapshot drift caused by expired session leases.
   """
-  admission, _ = await _read_admission_state(app_name, client)
-  if admission is None:
-    return 0
+  measure_drift = max_reclaim is None and drift_out is not None
+  snapshot_rev: int | None = None
+  if measure_drift:
+    raw_adm, adm_rev, snapshot_rev = await _await_etcd(
+      etcd_op.pull_from_etcd_by_key_snapshot(
+        _admission_state_key(app_name),
+        client=client,
+      )
+    )
+    if adm_rev is None:
+      return 0
+    baseline_adm = _normalize_admission_state(raw_adm)
+  else:
+    baseline_adm, _ = await _read_admission_state(app_name, client)
+    if baseline_adm is None:
+      return 0
+
+  baseline_bytes = max(int(baseline_adm.get("compact_reserved_bytes") or 0), 0)
+  baseline_count = max(int(baseline_adm.get("compact_reservation_count") or 0), 0)
   prefix = f"{_SESSION_PREFIX}/{app_name}/"
   now = utc_now()
-  expired: list[dict] = []
-  finalized_orphans: list[tuple[str, int]] = []
-  async for page in etcd_op.iter_etcd_prefix_pages(
-    prefix,
-    client=client,
-    page_size=200,
-    ignore_invalid_json=True,
-  ):
-    for full_key, raw, lease_id, mod_revision in page:
-      if not isinstance(raw, dict):
-        continue
-      if int(raw.get("quota_generation") or 1) != _COMPACT_QUOTA_GENERATION:
-        continue
-      if not _reservation_expired(raw, now):
-        continue
-      if bool(raw.get("quota_finalized")):
-        if cleanup_finalized_orphans and lease_id == 0:
-          finalized_orphans.append((str(full_key), mod_revision))
-        continue
-      item = dict(raw)
-      item.setdefault("object_key", str(full_key).rsplit("/", 1)[-1])
-      expired.append(item)
-      if max_reclaim is not None and len(expired) >= max_reclaim:
+
+  async def _scan_prefix(*, use_snapshot: bool) -> tuple[list[dict], list[tuple[str, int]], int, int]:
+    expired_items: list[dict] = []
+    orphan_items: list[tuple[str, int]] = []
+    scanned_bytes = 0
+    scanned_count = 0
+    rev = (snapshot_rev or 0) if use_snapshot else 0
+    page_iter = (
+      etcd_op.iter_etcd_prefix_pages(
+        prefix,
+        client=client,
+        page_size=200,
+        ignore_invalid_json=True,
+        revision=rev,
+      )
+      if rev > 0
+      else etcd_op.iter_etcd_prefix_pages(
+        prefix,
+        client=client,
+        page_size=200,
+        ignore_invalid_json=True,
+      )
+    )
+    async for page in page_iter:
+      for full_key, raw, lease_id, mod_revision in page:
+        if not isinstance(raw, dict):
+          continue
+        if int(raw.get("quota_generation") or 1) != _COMPACT_QUOTA_GENERATION:
+          continue
+        is_finalized = bool(raw.get("quota_finalized"))
+        if not is_finalized:
+          scanned_bytes += max(int(raw.get("declared_size_bytes") or 0), 0)
+          scanned_count += 1
+        if not _reservation_expired(raw, now):
+          continue
+        if is_finalized:
+          if cleanup_finalized_orphans and lease_id == 0:
+            orphan_items.append((str(full_key), mod_revision))
+          continue
+        item = dict(raw)
+        item.setdefault("object_key", str(full_key).rsplit("/", 1)[-1])
+        expired_items.append(item)
+        if max_reclaim is not None and len(expired_items) >= max_reclaim:
+          break
+      if max_reclaim is not None and len(expired_items) >= max_reclaim:
         break
-    if max_reclaim is not None and len(expired) >= max_reclaim:
-      break
+    return expired_items, orphan_items, scanned_bytes, scanned_count
+
+  compacted_err = getattr(aetcd_exceptions, "RevisionCompactedError", None)
+  drift_measured = measure_drift
+  try:
+    expired, finalized_orphans, scanned_unfinalized_bytes, scanned_unfinalized_count = await _scan_prefix(
+      use_snapshot=bool(measure_drift and snapshot_rev),
+    )
+  except Exception as error:
+    if (
+      measure_drift
+      and snapshot_rev
+      and isinstance(compacted_err, type)
+      and isinstance(error, compacted_err)
+    ):
+      logger.warning("Etcd 紧凑配额快照版本已压缩，跳过本轮计数漂移修正 app=%s rev=%s", app_name, snapshot_rev)
+      drift_measured = False
+      expired, finalized_orphans, scanned_unfinalized_bytes, scanned_unfinalized_count = await _scan_prefix(
+        use_snapshot=False,
+      )
+    else:
+      raise
+
+  if drift_out is not None:
+    if drift_measured:
+      drift_out["bytes"] = baseline_bytes - scanned_unfinalized_bytes
+      drift_out["count"] = baseline_count - scanned_unfinalized_count
+    else:
+      drift_out["bytes"] = 0
+      drift_out["count"] = 0
 
   if finalized_orphans:
     await _delete_finalized_orphan_keys(client, finalized_orphans)

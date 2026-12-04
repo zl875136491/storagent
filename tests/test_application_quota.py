@@ -3134,3 +3134,131 @@ async def test_terminal_sessions_use_short_terminal_lease_ttl(monkeypatch, quota
   assert session["status"] == "cancelled"
   expires_at = datetime.fromisoformat(session["expires_at"])
   assert (expires_at - utc_now()).total_seconds() <= 305
+
+
+@pytest.mark.asyncio
+async def test_multipart_list_parts_reads_without_app_lock(monkeypatch, quota_etcd):
+  await _seed_compact_admission(quota_etcd, app_name="compact-app", quota_bytes=10_000)
+  res = await files_quota.reserve_upload(
+    app_name="compact-app",
+    api_key_id="key-owner",
+    object_key="obj-list",
+    source_server="beijing",
+    declared_size_bytes=4,
+    use_compact_admission=True,
+  )
+  await files_quota.activate_reservation(res, "up-list")
+
+  @asynccontextmanager
+  async def fail_app_lock(*_args, **_kwargs):
+    raise AssertionError("list_parts should not acquire application_quota_lock")
+    yield  # pragma: no cover
+
+  fake_minio = SimpleNamespace(
+    _list_parts=lambda b, obj, *_args, **_kwargs: SimpleNamespace(
+      bucket_name=b,
+      object_name=obj,
+      parts=[SimpleNamespace(part_number=1, etag="etag-1", size=4, last_modified=None)],
+      part_number_marker=None,
+      next_part_number_marker=None,
+      is_truncated=False,
+    )
+  )
+  monkeypatch.setattr(files_quota, "application_quota_lock", fail_app_lock)
+  monkeypatch.setattr(files_service, "_get_minio_client_for_server", AsyncMock(return_value=fake_minio))
+
+  resp = await files_service.multipart_list_parts(
+    {"app_name": "compact-app", "api_key_id": "key-owner"},
+    "obj-list",
+    "up-list",
+    None,
+  )
+  assert len(resp.parts) == 1
+
+
+@pytest.mark.asyncio
+async def test_reconcile_heals_compact_reservation_drift_preserving_concurrent_ops(
+  monkeypatch,
+  quota_etcd,
+):
+  # Admission counter claims 5 reservations / 500 bytes, while only 1 expired (100B)
+  # + 1 active (50B) exist (350B / 3 leaked by expired leases).
+  await _seed_compact_admission(
+    quota_etcd,
+    app_name="drift-app",
+    quota_bytes=10_000,
+    active_usage_bytes=0,
+    compact_reserved_bytes=500,
+    compact_reservation_count=5,
+  )
+  client = _FakeEtcd(quota_etcd)
+  expired_at = (utc_now() - timedelta(minutes=10)).isoformat()
+  future_at = (utc_now() + timedelta(minutes=30)).isoformat()
+  await etcd_op.push_to_etcd(
+    "quota/uploads/drift-app/expired-1",
+    {
+      "version": 1,
+      "quota_generation": 2,
+      "app_name": "drift-app",
+      "api_key_id": "k1",
+      "object_key": "expired-1",
+      "upload_id": "",
+      "source_server": "beijing",
+      "declared_size_bytes": 100,
+      "status": "initializing",
+      "parts": {},
+      "quota_finalized": False,
+      "created_at": expired_at,
+      "expires_at": expired_at,
+    },
+    client=client,
+  )
+  await etcd_op.push_to_etcd(
+    "quota/uploads/drift-app/active-1",
+    {
+      "version": 1,
+      "quota_generation": 2,
+      "app_name": "drift-app",
+      "api_key_id": "k1",
+      "object_key": "active-1",
+      "upload_id": "up-active-1",
+      "source_server": "beijing",
+      "declared_size_bytes": 50,
+      "status": "active",
+      "parts": {},
+      "quota_finalized": False,
+      "created_at": future_at,
+      "expires_at": future_at,
+    },
+    client=client,
+  )
+
+  # Simulate a concurrent upload reserved mid-sweep (+75B / +1) after snapshot.
+  orig_delete_batch = files_quota._delete_expired_compact_batch
+
+  async def delete_then_concurrent_reserve(cli, app, items):
+    cleaned = await orig_delete_batch(cli, app, items)
+    await files_quota.reserve_upload(
+      app_name="drift-app",
+      api_key_id="k2",
+      object_key="concurrent-1",
+      source_server="beijing",
+      declared_size_bytes=75,
+      use_compact_admission=True,
+      client=cli,
+    )
+    return cleaned
+
+  monkeypatch.setattr(files_quota, "_delete_expired_compact_batch", delete_then_concurrent_reserve)
+  monkeypatch.setattr(files_quota, "_reconcile_state_locked", AsyncMock(return_value=(files_quota._normalize_state({}), [])))
+
+  result = await files_quota.reconcile_usage_aggregate(
+    "drift-app",
+    observed_usage=0,
+    quota_bytes=10_000,
+  )
+  assert result["cleaned_reservation_count"] == 1
+  admission = await _read_quota_key(quota_etcd, "quota/admission/apps/drift-app")
+  # Remaining = active-1 (50B, 1) + concurrent-1 (75B, 1) = 125B, 2.
+  assert admission["compact_reservation_count"] == 2
+  assert admission["compact_reserved_bytes"] == 125

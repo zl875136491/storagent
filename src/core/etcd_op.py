@@ -532,27 +532,14 @@ async def push_to_etcd(
       await client.close()
 
 
-async def _range_prefix_page(
-  client: Any,
-  cursor: bytes,
-  range_end: bytes,
-  *,
-  limit: int,
-):
-  """Fetch a bounded lexicographical page from Etcd without hitting 4 MiB limits."""
+async def _range_request(client: Any, request: Any):
+  """Execute one raw kvstub.Range RPC with pooled channel recovery."""
   from aetcd import exceptions as aetcd_exceptions
   from aetcd import rpc as aetcd_rpc
 
   async def _call_once():
     raw = getattr(client, "_inner", client)
     await raw.connect()
-    request = aetcd_rpc.RangeRequest(
-      key=cursor,
-      range_end=range_end,
-      limit=max(int(limit), 1),
-      sort_order=aetcd_rpc.RangeRequest.ASCEND,
-      sort_target=aetcd_rpc.RangeRequest.KEY,
-    )
     try:
       return await raw.kvstub.Range(
         request,
@@ -572,12 +559,73 @@ async def _range_prefix_page(
     raise
 
 
+async def pull_from_etcd_by_key_snapshot(
+  key: str,
+  client: Any = None,
+) -> tuple[dict, int | None, int | None]:
+  """Read a JSON key together with its mod_revision and cluster snapshot revision."""
+  if client is None:
+    client = await get_etcd_client()
+    should_close = True
+  else:
+    should_close = False
+
+  try:
+    raw = getattr(client, "_inner", client)
+    if hasattr(raw, "kvstub") and hasattr(raw, "connect"):
+      from aetcd import rpc as aetcd_rpc
+
+      request = aetcd_rpc.RangeRequest(key=f"{ETCD_PREFIX}{key}".encode(), limit=1)
+      response = await _range_request(client, request)
+      header = getattr(response, "header", None)
+      raw_rev = getattr(header, "revision", 0) or 0
+      cluster_rev = int(raw_rev) if int(raw_rev) > 0 else None
+      kvs = list(getattr(response, "kvs", None) or ())
+      if not kvs:
+        return {}, None, cluster_rev
+      kv = kvs[0]
+      parsed = json_loads(kv.value.decode("utf-8"))
+      return (
+        parsed if isinstance(parsed, dict) else {},
+        int(getattr(kv, "mod_revision", 0) or 0),
+        cluster_rev,
+      )
+    value, mod_rev = await pull_from_etcd_by_key_with_rev(key, client=client)
+    return value, mod_rev, None
+  finally:
+    if should_close:
+      await client.close()
+
+
+async def _range_prefix_page(
+  client: Any,
+  cursor: bytes,
+  range_end: bytes,
+  *,
+  limit: int,
+  revision: int = 0,
+):
+  """Fetch a bounded lexicographical page from Etcd without hitting 4 MiB limits."""
+  from aetcd import rpc as aetcd_rpc
+
+  request = aetcd_rpc.RangeRequest(
+    key=cursor,
+    range_end=range_end,
+    limit=max(int(limit), 1),
+    revision=max(int(revision), 0),
+    sort_order=aetcd_rpc.RangeRequest.ASCEND,
+    sort_target=aetcd_rpc.RangeRequest.KEY,
+  )
+  return await _range_request(client, request)
+
+
 async def iter_etcd_prefix_pages(
   prefix: str,
   client: aetcd.Client | None = None,
   *,
   page_size: int = 250,
   ignore_invalid_json: bool = False,
+  revision: int = 0,
 ) -> AsyncIterator[list[tuple[str, Any, int, int]]]:
   """Yield bounded pages of ``(full_key, parsed_value, lease_id, mod_revision)``."""
   if client is None:
@@ -601,6 +649,7 @@ async def iter_etcd_prefix_pages(
           cursor,
           range_end,
           limit=batch_limit,
+          revision=revision,
         )
         kvs = list(getattr(response, "kvs", None) or ())
         if not kvs:

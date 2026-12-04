@@ -31,9 +31,14 @@ async def _session_quota_guard(
   object_key: str,
   *,
   part_number: int | None = None,
+  read_only: bool = False,
 ):
   if files_quota.has_fallback_session(app_name, object_key):
     async with files_quota.fallback_session_client() as quota_client:
+      yield quota_client
+    return
+  if read_only:
+    async with files_quota.quota_request_client() as quota_client:
       yield quota_client
     return
   lock_cm = (
@@ -588,7 +593,7 @@ async def multipart_list_parts(
   api_key_id = str(app_context.get("api_key_id") or "")
   b = app_name
   key = object_key.strip()
-  async with _session_quota_guard(app_name, key) as quota_client:
+  async with _session_quota_guard(app_name, key, read_only=True) as quota_client:
     reservation = await files_quota.get_upload_session(
       quota_client,
       app_name=app_name,

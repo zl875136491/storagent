@@ -35,6 +35,8 @@ COPY requirements.txt ./requirements.txt
 RUN python -m pip install \
       --no-cache-dir \
       --disable-pip-version-check \
+      --timeout 120 \
+      --retries 10 \
       --index-url "${PIP_INDEX_URL}" \
       -r requirements.txt
 

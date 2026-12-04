@@ -92,7 +92,7 @@ pipeline {
                         "$TEST_IMAGE" \
                         bash -c '
                             set -Eeuo pipefail
-                            python -m pip install --no-cache-dir -r requirements-dev.txt
+                            python -m pip install --no-cache-dir --timeout 120 --retries 10 -r requirements-dev.txt
                             python -m pytest -q -p no:cacheprovider --ignore=tests/virtual_storage
                         '
                 '''

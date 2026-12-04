@@ -193,3 +193,74 @@ async def test_pull_from_etcd_by_prefix_paginates_and_recovers_pool(reset_etcd_p
     (1, b"/storagent/quota/uploads/big-app/k2\x00", 2),
     (2, b"/storagent/quota/uploads/big-app/k2\x00", 2),
   ]
+
+
+@pytest.mark.asyncio
+async def test_snapshot_read_and_revision_pinned_prefix_scan(reset_etcd_pool, monkeypatch):
+  from types import SimpleNamespace
+  from aetcd import rpc as aetcd_rpc
+
+  seen_revisions = []
+
+  class _SnapKVStub:
+    async def Range(self, request, timeout=None, metadata=None):
+      seen_revisions.append((request.key, request.revision))
+      if request.range_end == b"":
+        return SimpleNamespace(
+          header=SimpleNamespace(revision=777),
+          kvs=[
+            SimpleNamespace(
+              key=b"/storagent/quota/admission/apps/app-1",
+              value=b'{"compact_reservation_count":2}',
+              mod_revision=50,
+            )
+          ],
+        )
+      return SimpleNamespace(
+        header=SimpleNamespace(revision=778),
+        kvs=[
+          SimpleNamespace(
+            key=b"/storagent/quota/uploads/app-1/o1",
+            value=b'{"quota_finalized":false}',
+            lease=1,
+            mod_revision=51,
+          )
+        ],
+        more=False,
+      )
+
+  class _SnapClient:
+    def __init__(self, **_kwargs):
+      self.kvstub = _SnapKVStub()
+      self._timeout = 3
+      self.metadata = ()
+
+    async def connect(self):
+      return None
+
+    async def close(self):
+      return None
+
+  monkeypatch.setattr(etcd_op, "aetcd", type("A", (), {"Client": _SnapClient, "rpc": aetcd_rpc}))
+  client = await etcd_op.get_etcd_client()
+  val, mod_rev, cluster_rev = await etcd_op.pull_from_etcd_by_key_snapshot(
+    "quota/admission/apps/app-1",
+    client=client,
+  )
+  assert val == {"compact_reservation_count": 2}
+  assert mod_rev == 50
+  assert cluster_rev == 777
+
+  pages = [
+    page
+    async for page in etcd_op.iter_etcd_prefix_pages(
+      "quota/uploads/app-1/",
+      client=client,
+      revision=cluster_rev,
+    )
+  ]
+  assert len(pages) == 1
+  assert seen_revisions == [
+    (b"/storagent/quota/admission/apps/app-1", 0),
+    (b"/storagent/quota/uploads/app-1/", 777),
+  ]
