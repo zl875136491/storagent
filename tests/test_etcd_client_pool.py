@@ -116,3 +116,80 @@ async def test_pooled_status_retries_after_invalid_auth_token(reset_etcd_pool, m
   assert await pooled.status() == "ok"
   assert AuthFake.created == 2
   assert pooled._inner.generation == 2
+
+
+@pytest.mark.asyncio
+async def test_etcd_client_options_enables_large_grpc_message_cap(reset_etcd_pool):
+  pooled = await etcd_op.get_etcd_client()
+  options = pooled._inner.kwargs.get("options") or {}
+  assert options.get("grpc.max_receive_message_length") == 64 * 1024 * 1024
+  assert options.get("grpc.keepalive_time_ms") == 30_000
+
+
+@pytest.mark.asyncio
+async def test_pull_from_etcd_by_prefix_paginates_and_recovers_pool(reset_etcd_pool, monkeypatch):
+  from types import SimpleNamespace
+  from aetcd import rpc as aetcd_rpc
+
+  seen_cursors = []
+  range_calls = 0
+
+  class _FakeKVStub:
+    def __init__(self, generation: int):
+      self.generation = generation
+
+    async def Range(self, request, timeout=None, metadata=None):
+      nonlocal range_calls
+      range_calls += 1
+      seen_cursors.append((self.generation, request.key, request.limit))
+      if self.generation == 1 and range_calls == 2:
+        raise RuntimeError("unavailable: socket closed")
+      if request.key == b"/storagent/quota/uploads/big-app/":
+        return SimpleNamespace(
+          kvs=[
+            SimpleNamespace(key=b"/storagent/quota/uploads/big-app/k1", value=b'{"n":1}', lease=11, mod_revision=10),
+            SimpleNamespace(key=b"/storagent/quota/uploads/big-app/k2", value=b'{"n":2}', lease=0, mod_revision=11),
+          ],
+          more=True,
+        )
+      return SimpleNamespace(
+        kvs=[
+          SimpleNamespace(key=b"/storagent/quota/uploads/big-app/k3", value=b'{"n":3}', lease=22, mod_revision=12),
+        ],
+        more=False,
+      )
+
+  class _RangeClient:
+    created = 0
+
+    def __init__(self, **kwargs):
+      type(self).created += 1
+      self.generation = type(self).created
+      self.kvstub = _FakeKVStub(self.generation)
+      self._timeout = 3
+      self.metadata = ()
+
+    async def connect(self):
+      return None
+
+    async def get_prefix(self, *_args, **_kwargs):
+      raise AssertionError("unbounded get_prefix must not be used when kvstub is available")
+
+    async def close(self):
+      return None
+
+  monkeypatch.setattr(etcd_op, "aetcd", type("A", (), {"Client": _RangeClient, "rpc": aetcd_rpc}))
+  client = await etcd_op.get_etcd_client()
+  result = await etcd_op.pull_from_etcd_by_prefix("quota/uploads/big-app/", client=client, page_size=2)
+
+  assert result == {
+    "/storagent/quota/uploads/big-app/k1": {"n": 1},
+    "/storagent/quota/uploads/big-app/k2": {"n": 2},
+    "/storagent/quota/uploads/big-app/k3": {"n": 3},
+  }
+  assert _RangeClient.created == 2
+  assert seen_cursors == [
+    (1, b"/storagent/quota/uploads/big-app/", 2),
+    (1, b"/storagent/quota/uploads/big-app/k2\x00", 2),
+    (2, b"/storagent/quota/uploads/big-app/k2\x00", 2),
+  ]

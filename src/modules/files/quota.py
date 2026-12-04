@@ -8,10 +8,13 @@ import logging
 import random
 import secrets
 import weakref
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Awaitable, Callable
+
+from aetcd import exceptions as aetcd_exceptions
+import grpc
 
 from src.configs.configs import settings
 from src.core import etcd_op
@@ -24,6 +27,10 @@ logger = logging.getLogger(__name__)
 _LOCK_FAILURES = weakref.WeakKeyDictionary()
 _ACTIVE_QUOTA_CLIENT: contextvars.ContextVar[Any | None] = contextvars.ContextVar(
   "active_quota_client",
+  default=None,
+)
+_ETCD_TIMEOUT_OVERRIDE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+  "quota_etcd_timeout_override",
   default=None,
 )
 
@@ -40,10 +47,27 @@ _QUOTA_AGGREGATE_NOT_READY_REASON = "应用配额聚合尚未初始化，请稍�
 _FALLBACK_SESSIONS: dict[str, dict[str, Any]] = {}
 _fallback_lock: asyncio.Lock | None = None
 _fallback_lock_loop: asyncio.AbstractEventLoop | None = None
+_cleanup_locks: dict[tuple[int, str], asyncio.Lock] = {}
 
 
 class EtcdAdmissionUnavailable(Exception):
   """Compact Etcd admission did not complete within the request budget."""
+
+
+def _etcd_error_types() -> tuple[type[BaseException], ...]:
+  types: list[type[BaseException]] = [grpc.RpcError]
+  for attr_name in ("ClientError", "EtcdException"):
+    exc_type = getattr(aetcd_exceptions, attr_name, None)
+    if isinstance(exc_type, type) and issubclass(exc_type, BaseException):
+      types.append(exc_type)
+  return tuple(types)
+
+
+def _session_etcd_error(
+  error: BaseException,
+  message: str = "跨节点上传会话状态同步暂不可用，请稍后重试",
+) -> CustomException:
+  return CustomException(ErrorDesc.SYNC_FAILED, message)
 
 
 class _LocalLease:
@@ -70,8 +94,22 @@ class _NullEtcdClient:
     return None
 
 
+@asynccontextmanager
+async def fallback_session_client() -> AsyncIterator[_NullEtcdClient]:
+  """Provide a no-op Etcd client for uploads initiated under local fallback."""
+  yield _NullEtcdClient()
+
+
+def has_fallback_session(app_name: str, object_key: str) -> bool:
+  return _session_key(app_name, object_key) in _FALLBACK_SESSIONS
+
+
 def _etcd_admission_timeout_seconds() -> float:
   return max(float(settings.QUOTA_ETCD_ADMISSION_TIMEOUT_SECONDS), 0.05)
+
+
+def _etcd_operation_timeout_seconds() -> float:
+  return max(float(settings.QUOTA_ETCD_ADMISSION_TIMEOUT_SECONDS), 5.0)
 
 
 def _fallback_session_lock() -> asyncio.Lock:
@@ -83,19 +121,44 @@ def _fallback_session_lock() -> asyncio.Lock:
   return _fallback_lock
 
 
+def _cleanup_app_lock(app_name: str) -> asyncio.Lock:
+  loop_id = id(asyncio.get_running_loop())
+  key = (loop_id, app_name)
+  lock = _cleanup_locks.get(key)
+  if lock is None:
+    lock = asyncio.Lock()
+    _cleanup_locks[key] = lock
+  return lock
+
+
 def reset_application_fallback_sessions() -> None:
   _FALLBACK_SESSIONS.clear()
 
 
-async def _await_etcd(awaitable):
+@contextmanager
+def _etcd_timeout_scope(seconds: float):
+  token = _ETCD_TIMEOUT_OVERRIDE.set(max(float(seconds), 0.01))
   try:
-    return await asyncio.wait_for(awaitable, timeout=_etcd_admission_timeout_seconds())
+    yield
+  finally:
+    _ETCD_TIMEOUT_OVERRIDE.reset(token)
+
+
+async def _await_etcd(awaitable, *, timeout: float | None = None):
+  effective_timeout = timeout if timeout is not None else _ETCD_TIMEOUT_OVERRIDE.get()
+  budget = (
+    _etcd_admission_timeout_seconds()
+    if effective_timeout is None
+    else max(float(effective_timeout), 0.01)
+  )
+  try:
+    return await asyncio.wait_for(awaitable, timeout=budget)
   except asyncio.TimeoutError as error:
-    raise EtcdAdmissionUnavailable("etcd admission timed out") from error
+    raise EtcdAdmissionUnavailable("etcd operation timed out") from error
 
 
 def _should_use_application_quota_fallback(error: BaseException) -> bool:
-  if isinstance(error, EtcdAdmissionUnavailable):
+  if isinstance(error, (EtcdAdmissionUnavailable, TimeoutError, *_etcd_error_types())):
     return True
   if not isinstance(error, CustomException):
     return False
@@ -184,6 +247,20 @@ def _new_expiry(now: datetime | None = None) -> datetime:
   now = now or utc_now()
   ttl = max(int(settings.APPLICATION_QUOTA_RESERVATION_TTL_SECONDS), 60)
   return now + timedelta(seconds=ttl)
+
+
+def _terminal_ttl_seconds() -> int:
+  active_ttl = max(int(settings.APPLICATION_QUOTA_RESERVATION_TTL_SECONDS), 60)
+  terminal_ttl = max(
+    int(getattr(settings, "APPLICATION_QUOTA_TERMINAL_SESSION_TTL_SECONDS", 3600)),
+    60,
+  )
+  return min(terminal_ttl, active_ttl)
+
+
+def _terminal_expiry(now: datetime | None = None) -> datetime:
+  now = now or utc_now()
+  return now + timedelta(seconds=_terminal_ttl_seconds())
 
 
 def _normalize_state(raw: dict | None) -> dict:
@@ -355,7 +432,13 @@ def _validate_identity(
 
 @asynccontextmanager
 async def _distributed_lock(lock_name: str) -> AsyncIterator[Any]:
-  client = await etcd_op.get_etcd_client()
+  try:
+    client = await _await_etcd(
+      etcd_op.get_etcd_client(),
+      timeout=_etcd_operation_timeout_seconds(),
+    )
+  except (EtcdAdmissionUnavailable, TimeoutError, *_etcd_error_types()) as error:
+    raise _session_etcd_error(error, "跨节点配额锁暂不可用，请稍后重试") from error
   ttl = max(int(settings.REPLICATION_LOCK_TTL_SECONDS), 30)
   timeout = max(int(settings.REPLICATION_LOCK_TIMEOUT_SECONDS), 1)
   lock = client.lock(f"{_LOCK_PREFIX}/{lock_name}".encode(), ttl=ttl)
@@ -382,7 +465,10 @@ async def _distributed_lock(lock_name: str) -> AsyncIterator[Any]:
         return
 
   try:
-    acquired = await lock.acquire(timeout=timeout)
+    try:
+      acquired = await lock.acquire(timeout=timeout)
+    except (TimeoutError, *_etcd_error_types()) as error:
+      raise _session_etcd_error(error, "跨节点配额锁暂不可用，请稍后重试") from error
     if not acquired:
       raise CustomException(ErrorDesc.STATUS_ERR, "应用配额正在由其他请求更新，请稍后重试")
     refresh_task = asyncio.create_task(refresh_lock())
@@ -461,22 +547,26 @@ async def _read_dict(key: str, client: Any) -> dict:
   fallback = _FALLBACK_SESSIONS.get(key)
   if fallback is not None:
     return dict(fallback)
+  return await _await_etcd(etcd_op.pull_from_etcd_by_key(key, client=client))
+
+
+async def _read_session_dict(key: str, client: Any) -> dict:
+  """Read an upload session without masking Etcd outages as missing sessions."""
+  fallback = _FALLBACK_SESSIONS.get(key)
+  if fallback is not None:
+    return dict(fallback)
   try:
-    return await _await_etcd(etcd_op.pull_from_etcd_by_key(key, client=client))
-  except EtcdAdmissionUnavailable:
-    return {}
+    with _etcd_timeout_scope(_etcd_operation_timeout_seconds()):
+      return await _read_dict(key, client)
+  except (EtcdAdmissionUnavailable, TimeoutError, *_etcd_error_types()) as error:
+    raise _session_etcd_error(error) from error
 
 
-async def _read_dict_with_rev(
-  key: str,
-  client: Any,
-) -> tuple[dict, int | None]:
+async def _read_dict_with_rev(key: str, client: Any) -> tuple[dict, int | None]:
   fallback = _FALLBACK_SESSIONS.get(key)
   if fallback is not None:
     return dict(fallback), 1
-  return await _await_etcd(
-    etcd_op.pull_from_etcd_by_key_with_rev(key, client=client),
-  )
+  return await _await_etcd(etcd_op.pull_from_etcd_by_key_with_rev(key, client=client))
 
 
 async def _cas_put_many(
@@ -493,15 +583,17 @@ async def _cas_put_many(
     else:
       compares.append(client.transactions.mod(full_key) == revision)
     payload = json.dumps(value, separators=(",", ":")).encode()
-    if lease is None:
+    if lease is None or isinstance(lease, _LocalLease):
       operations.append(client.transactions.put(full_key, payload))
     else:
       operations.append(client.transactions.put(full_key, payload, lease=lease))
-  status, _ = await _await_etcd(client.transaction(
-    compare=compares,
-    success=operations,
-    failure=[],
-  ))
+  status, _ = await _await_etcd(
+    client.transaction(
+      compare=compares,
+      success=operations,
+      failure=[],
+    )
+  )
   return bool(status)
 
 
@@ -517,12 +609,21 @@ async def _merge_quota_session(
       updated = mutator(dict(_FALLBACK_SESSIONS[key]))
       _FALLBACK_SESSIONS[key] = updated
       return updated
-  return await etcd_op.merge_update_etcd_key(
-    key,
-    mutator,
-    client=client,
-    lease=lease,
-  )
+  effective_lease = None if isinstance(lease, _LocalLease) else lease
+  try:
+    return await _await_etcd(
+      etcd_op.merge_update_etcd_key(
+        key,
+        mutator,
+        client=client,
+        lease=effective_lease,
+      ),
+      timeout=_etcd_operation_timeout_seconds(),
+    )
+  except CustomException:
+    raise
+  except (EtcdAdmissionUnavailable, TimeoutError, RuntimeError, *_etcd_error_types()) as error:
+    raise _session_etcd_error(error, "跨节点上传会话状态写入失败，请稍后重试") from error
 
 
 async def _finalize_application_fallback(
@@ -536,7 +637,7 @@ async def _finalize_application_fallback(
     if isinstance(session, dict):
       session["quota_finalized"] = True
       session["status"] = "completed" if completed else "aborted"
-      session["expires_at"] = _new_expiry().isoformat()
+      session["expires_at"] = _terminal_expiry().isoformat()
   if completed:
     await _bump_application_quota_usage(
       reservation.app_name,
@@ -673,80 +774,83 @@ async def reconcile_usage_aggregate(
   request-time diagnostics can remain aggregate-only.
   """
   async with application_quota_lock(app_name) as client:
-    # The compact admission record must contain the authoritative limit before
-    # request traffic is allowed to use it. Resolve that limit in the
-    # background authority pass, where reading the (potentially large)
-    # applications document is acceptable; multipart/init never performs this
-    # fallback read.
-    if quota_bytes is None or int(quota_bytes) <= 0:
-      applications = await _read_dict("applications", client)
-      entry = applications.get(app_name)
-      if not isinstance(entry, dict):
-        raise CustomException(ErrorDesc.SYNC_FAILED, "应用未写入跨节点配置")
-      try:
-        quota_bytes = int(entry.get("quota_bytes") or 0)
-      except (TypeError, ValueError) as error:
-        raise CustomException(ErrorDesc.SYNC_FAILED, "应用配额不是正整数") from error
-      if quota_bytes <= 0:
-        raise CustomException(ErrorDesc.SYNC_FAILED, "应用配额不是正整数")
+    with _etcd_timeout_scope(max(_etcd_operation_timeout_seconds(), 10.0)):
+      # The compact admission record must contain the authoritative limit before
+      # request traffic is allowed to use it. Resolve that limit in the
+      # background authority pass, where reading the (potentially large)
+      # applications document is acceptable; multipart/init never performs this
+      # fallback read.
+      if quota_bytes is None or int(quota_bytes) <= 0:
+        applications = await _read_dict("applications", client)
+        entry = applications.get(app_name)
+        if not isinstance(entry, dict):
+          raise CustomException(ErrorDesc.SYNC_FAILED, "应用未写入跨节点配置")
+        try:
+          quota_bytes = int(entry.get("quota_bytes") or 0)
+        except (TypeError, ValueError) as error:
+          raise CustomException(ErrorDesc.SYNC_FAILED, "应用配额不是正整数") from error
+        if quota_bytes <= 0:
+          raise CustomException(ErrorDesc.SYNC_FAILED, "应用配额不是正整数")
 
-    legacy_state, cleaned = await _reconcile_state_locked(
-      app_name,
-      client,
-      observed_usage=max(int(observed_usage), 0),
-    )
-    legacy_reserved_bytes, legacy_reservation_count = _legacy_reserved_totals(
-      legacy_state
-    )
-    compact_cleaned = await _cleanup_expired_compact_sessions_locked(
-      app_name,
-      client,
-    )
-    key = _admission_state_key(app_name)
-    for attempt in range(etcd_op.CAS_MAX_RETRIES):
-      state, revision = await _read_admission_state(app_name, client)
-      if state is None:
-        updated = _admission_from_legacy(
-          legacy_state,
-          quota_bytes=max(int(quota_bytes), 1),
-        )
+      legacy_state, cleaned = await _reconcile_state_locked(
+        app_name,
+        client,
+        observed_usage=max(int(observed_usage), 0),
+      )
+      legacy_reserved_bytes, legacy_reservation_count = _legacy_reserved_totals(
+        legacy_state
+      )
+      compact_cleaned = await _cleanup_expired_compact_sessions_locked(
+        app_name,
+        client,
+        max_reclaim=None,
+        cleanup_finalized_orphans=True,
+      )
+      key = _admission_state_key(app_name)
+      for attempt in range(etcd_op.CAS_MAX_RETRIES):
+        state, revision = await _read_admission_state(app_name, client)
+        if state is None:
+          updated = _admission_from_legacy(
+            legacy_state,
+            quota_bytes=max(int(quota_bytes), 1),
+          )
+        else:
+          updated = dict(state)
+          updated["quota_bytes"] = max(int(quota_bytes), 1)
+          updated["observed_usage_bytes"] = max(
+            int(updated.get("observed_usage_bytes") or 0),
+            int(legacy_state.get("observed_usage_bytes") or 0),
+          )
+          updated["active_usage_bytes"] = max(
+            int(updated.get("active_usage_bytes") or 0),
+            int(legacy_state.get("active_usage_bytes") or 0),
+          )
+          updated["logical_usage_initialized"] = (
+            bool(updated.get("logical_usage_initialized"))
+            or bool(legacy_state.get("logical_usage_initialized"))
+          )
+          updated["observed_usage_updated_at"] = (
+            legacy_state.get("observed_usage_updated_at")
+            or updated.get("observed_usage_updated_at")
+          )
+          updated["legacy_reserved_bytes"] = legacy_reserved_bytes
+          updated["legacy_reservation_count"] = legacy_reservation_count
+          updated["reserved_bytes"] = (
+            legacy_reserved_bytes
+            + max(int(updated.get("compact_reserved_bytes") or 0), 0)
+          )
+          updated["reservation_count"] = (
+            legacy_reservation_count
+            + max(int(updated.get("compact_reservation_count") or 0), 0)
+          )
+          updated["legacy_snapshot_at"] = utc_now().isoformat()
+        updated = _normalize_admission_state(updated)
+        if await _cas_put_many(client, [(key, updated, revision, None)]):
+          state = updated
+          break
+        await asyncio.sleep(0.05 * (attempt + 1))
       else:
-        updated = dict(state)
-        updated["quota_bytes"] = max(int(quota_bytes), 1)
-        updated["observed_usage_bytes"] = max(
-          int(updated.get("observed_usage_bytes") or 0),
-          int(legacy_state.get("observed_usage_bytes") or 0),
-        )
-        updated["active_usage_bytes"] = max(
-          int(updated.get("active_usage_bytes") or 0),
-          int(legacy_state.get("active_usage_bytes") or 0),
-        )
-        updated["logical_usage_initialized"] = (
-          bool(updated.get("logical_usage_initialized"))
-          or bool(legacy_state.get("logical_usage_initialized"))
-        )
-        updated["observed_usage_updated_at"] = (
-          legacy_state.get("observed_usage_updated_at")
-          or updated.get("observed_usage_updated_at")
-        )
-        updated["legacy_reserved_bytes"] = legacy_reserved_bytes
-        updated["legacy_reservation_count"] = legacy_reservation_count
-        updated["reserved_bytes"] = (
-          legacy_reserved_bytes
-          + max(int(updated.get("compact_reserved_bytes") or 0), 0)
-        )
-        updated["reservation_count"] = (
-          legacy_reservation_count
-          + max(int(updated.get("compact_reservation_count") or 0), 0)
-        )
-        updated["legacy_snapshot_at"] = utc_now().isoformat()
-      updated = _normalize_admission_state(updated)
-      if await _cas_put_many(client, [(key, updated, revision, None)]):
-        state = updated
-        break
-      await asyncio.sleep(0.05 * (attempt + 1))
-    else:
-      raise RuntimeError("无法刷新应用配额准入聚合")
+        raise RuntimeError("无法刷新应用配额准入聚合")
   active = max(int(state.get("active_usage_bytes") or 0), 0)
   observed = max(int(state.get("observed_usage_bytes") or 0), 0)
   initialized = bool(state.get("logical_usage_initialized"))
@@ -767,13 +871,23 @@ async def _delete_key(key: str, client: Any) -> None:
     return
 
 
-async def _new_session_lease(client: Any):
-  ttl = max(int(settings.APPLICATION_QUOTA_RESERVATION_TTL_SECONDS), 60)
+async def _new_session_lease(client: Any, *, ttl_seconds: int | None = None):
+  ttl = max(
+    int(
+      settings.APPLICATION_QUOTA_RESERVATION_TTL_SECONDS
+      if ttl_seconds is None
+      else ttl_seconds
+    ),
+    60,
+  )
   if isinstance(client, _NullEtcdClient):
     return _LocalLease(ttl)
   try:
-    return await _await_etcd(client.lease(ttl))
-  except (EtcdAdmissionUnavailable, AttributeError):
+    return await _await_etcd(
+      client.lease(ttl),
+      timeout=_etcd_operation_timeout_seconds(),
+    )
+  except (EtcdAdmissionUnavailable, AttributeError, TimeoutError, *_etcd_error_types()):
     return _LocalLease(ttl)
 
 
@@ -804,113 +918,352 @@ async def _cleanup_minio_reservations(
   from src.core.minio_op import get_minio_client
   from src.modules.storage import crud as storage_crud
 
+  abort_semaphore = asyncio.Semaphore(10)
+
   async def abort_one(data: dict) -> bool:
-    upload_id = str(data.get("upload_id") or "")
-    object_key = str(data.get("object_key") or "")
-    source_server = str(data.get("source_server") or "")
-    # A process may stop before MinIO returned an upload ID. No addressable
-    # multipart upload exists in that state, so the reservation can be removed.
-    if not upload_id:
-      return True
-    if not object_key or not source_server:
-      logger.warning(
-        "Expired multipart cleanup retained incomplete reservation app=%s "
-        "object=%s source=%s",
-        app_name,
-        object_key,
-        source_server,
-      )
-      return False
-    try:
-      server = await storage_crud.read_minio_server_by_region_name(source_server)
-      if not server:
+    async with abort_semaphore:
+      upload_id = str(data.get("upload_id") or "")
+      object_key = str(data.get("object_key") or "")
+      source_server = str(data.get("source_server") or "")
+      # A process may stop before MinIO returned an upload ID. No addressable
+      # multipart upload exists in that state, so the reservation can be removed.
+      if not upload_id:
+        return True
+      if not object_key or not source_server:
         logger.warning(
-          "Expired multipart cleanup retained reservation because source is "
-          "unknown app=%s object=%s source=%s",
+          "Expired multipart cleanup retained incomplete reservation app=%s "
+          "object=%s source=%s",
           app_name,
           object_key,
           source_server,
         )
         return False
-      access_key, secret_key = storage_crud.plain_minio_credentials(server)
-      minio_client = get_minio_client(
-        server.host,
-        server.minio_port,
-        access_key,
-        secret_key,
-      )
-      await asyncio.to_thread(
-        minio_client._abort_multipart_upload,
-        app_name,
-        object_key,
-        upload_id,
-      )
-      return True
-    except Exception as error:
-      if _is_no_such_upload_error(error):
+      try:
+        server = await storage_crud.read_minio_server_by_region_name(source_server)
+        if not server:
+          logger.warning(
+            "Expired multipart cleanup retained reservation because source is "
+            "unknown app=%s object=%s source=%s",
+            app_name,
+            object_key,
+            source_server,
+          )
+          return False
+        access_key, secret_key = storage_crud.plain_minio_credentials(server)
+        minio_client = get_minio_client(
+          server.host,
+          server.minio_port,
+          access_key,
+          secret_key,
+        )
+        await asyncio.to_thread(
+          minio_client._abort_multipart_upload,
+          app_name,
+          object_key,
+          upload_id,
+        )
         return True
-      logger.warning(
-        "Expired multipart abort failed app=%s object=%s source=%s: %s",
-        app_name,
-        object_key,
-        source_server,
-        error,
-      )
-      return False
+      except Exception as error:
+        if _is_no_such_upload_error(error):
+          return True
+        logger.warning(
+          "Expired multipart abort failed app=%s object=%s source=%s: %s",
+          app_name,
+          object_key,
+          source_server,
+          error,
+        )
+        return False
 
   results = await asyncio.gather(*(abort_one(data) for data in reservations))
   return [data for data, success in zip(reservations, results) if success]
 
 
+async def _delete_finalized_orphan_keys(
+  client: Any,
+  orphans: list[tuple[str, int]],
+) -> int:
+  """Delete expired finalized session keys that lacked an active Etcd lease."""
+  if not orphans or isinstance(client, _NullEtcdClient):
+    return 0
+  deleted = 0
+  batch_size = 25
+  with _etcd_timeout_scope(_etcd_operation_timeout_seconds()):
+    for offset in range(0, len(orphans), batch_size):
+      chunk = orphans[offset:offset + batch_size]
+      compares = []
+      operations = []
+      for full_key_str, mod_rev in chunk:
+        if mod_rev <= 0:
+          continue
+        raw_key = full_key_str.encode()
+        compares.append(client.transactions.mod(raw_key) == mod_rev)
+        operations.append(client.transactions.delete(raw_key))
+      if compares and operations:
+        try:
+          status, _ = await _await_etcd(
+            client.transaction(compare=compares, success=operations, failure=[]),
+          )
+          if status:
+            deleted += len(operations)
+            continue
+        except Exception:
+          pass
+      for full_key_str, _mod_rev in chunk:
+        short_key = full_key_str.removeprefix(etcd_op.ETCD_PREFIX)
+        try:
+          current, rev = await _read_dict_with_rev(short_key, client)
+          if rev is None:
+            continue
+          if isinstance(current, dict) and bool(current.get("quota_finalized")) and _reservation_expired(current, utc_now()):
+            raw_key = _full_key(short_key)
+            ok, _ = await _await_etcd(
+              client.transaction(
+                compare=[client.transactions.mod(raw_key) == rev],
+                success=[client.transactions.delete(raw_key)],
+                failure=[],
+              ),
+            )
+            if ok:
+              deleted += 1
+        except Exception:
+          continue
+  return deleted
+
+
+def _decrement_admission_counts(
+  admission: dict,
+  *,
+  release_bytes: int,
+  release_count: int,
+) -> dict:
+  updated = dict(admission)
+  updated["compact_reserved_bytes"] = max(
+    int(updated.get("compact_reserved_bytes") or 0) - max(int(release_bytes), 0),
+    0,
+  )
+  updated["compact_reservation_count"] = max(
+    int(updated.get("compact_reservation_count") or 0) - max(int(release_count), 0),
+    0,
+  )
+  updated["reserved_bytes"] = max(
+    int(updated.get("legacy_reserved_bytes") or 0)
+    + int(updated["compact_reserved_bytes"]),
+    0,
+  )
+  updated["reservation_count"] = max(
+    int(updated.get("legacy_reservation_count") or 0)
+    + int(updated["compact_reservation_count"]),
+    0,
+  )
+  return _normalize_admission_state(updated)
+
+
+async def _delete_single_expired_compact_reservation(
+  client: Any,
+  app_name: str,
+  data: dict,
+) -> bool:
+  reservation = _reservation_from_dict(app_name, data)
+  state_key = _admission_state_key(app_name)
+  session_key = _session_key(app_name, reservation.object_key)
+  with _etcd_timeout_scope(_etcd_operation_timeout_seconds()):
+    for attempt in range(min(int(etcd_op.CAS_MAX_RETRIES), 4)):
+      admission, admission_revision = await _read_dict_with_rev(state_key, client)
+      if admission_revision is None or not isinstance(admission, dict):
+        return False
+      admission = _normalize_admission_state(admission)
+      session, session_revision = await _read_dict_with_rev(session_key, client)
+      if session_revision is None or not isinstance(session, dict):
+        return False
+      if int(session.get("quota_generation") or 1) != _COMPACT_QUOTA_GENERATION:
+        return False
+      if bool(session.get("quota_finalized")):
+        return False
+      try:
+        _validate_identity(
+          session,
+          api_key_id=reservation.api_key_id,
+          object_key=reservation.object_key,
+          upload_id=reservation.upload_id,
+        )
+      except CustomException:
+        return False
+      updated_admission = _decrement_admission_counts(
+        admission,
+        release_bytes=reservation.declared_size_bytes,
+        release_count=1,
+      )
+      adm_full = _full_key(state_key)
+      sess_full = _full_key(session_key)
+      status, _ = await _await_etcd(
+        client.transaction(
+          compare=[
+            client.transactions.mod(adm_full) == admission_revision,
+            client.transactions.mod(sess_full) == session_revision,
+          ],
+          success=[
+            client.transactions.put(
+              adm_full,
+              json.dumps(updated_admission, separators=(",", ":")).encode(),
+            ),
+            client.transactions.delete(sess_full),
+          ],
+          failure=[],
+        ),
+      )
+      if status:
+        return True
+      await asyncio.sleep(0.05 * (attempt + 1))
+  return False
+
+
+async def _delete_expired_compact_batch(
+  client: Any,
+  app_name: str,
+  aborted_items: list[dict],
+) -> int:
+  """Release expired compact reservations and delete their keys atomically in batches."""
+  if not aborted_items:
+    return 0
+  state_key = _admission_state_key(app_name)
+  adm_full = _full_key(state_key)
+  cleaned = 0
+  batch_size = 25
+  with _etcd_timeout_scope(_etcd_operation_timeout_seconds()):
+    for offset in range(0, len(aborted_items), batch_size):
+      chunk = aborted_items[offset:offset + batch_size]
+      try:
+        admission, admission_revision = await _read_dict_with_rev(state_key, client)
+        if admission_revision is None or not isinstance(admission, dict):
+          break
+        admission = _normalize_admission_state(admission)
+        compares = [client.transactions.mod(adm_full) == admission_revision]
+        deletes = []
+        matched: list[dict] = []
+        release_bytes = 0
+        for item in chunk:
+          reservation = _reservation_from_dict(app_name, item)
+          session_key = _session_key(app_name, reservation.object_key)
+          session, session_revision = await _read_dict_with_rev(session_key, client)
+          if session_revision is None or not isinstance(session, dict):
+            continue
+          if int(session.get("quota_generation") or 1) != _COMPACT_QUOTA_GENERATION:
+            continue
+          if bool(session.get("quota_finalized")):
+            continue
+          try:
+            _validate_identity(
+              session,
+              api_key_id=reservation.api_key_id,
+              object_key=reservation.object_key,
+              upload_id=reservation.upload_id,
+            )
+          except CustomException:
+            continue
+          sess_full = _full_key(session_key)
+          compares.append(client.transactions.mod(sess_full) == session_revision)
+          deletes.append(client.transactions.delete(sess_full))
+          matched.append(item)
+          release_bytes += reservation.declared_size_bytes
+
+        if not matched:
+          continue
+        updated_admission = _decrement_admission_counts(
+          admission,
+          release_bytes=release_bytes,
+          release_count=len(matched),
+        )
+        operations = [
+          client.transactions.put(
+            adm_full,
+            json.dumps(updated_admission, separators=(",", ":")).encode(),
+          ),
+          *deletes,
+        ]
+        status, _ = await _await_etcd(
+          client.transaction(compare=compares, success=operations, failure=[]),
+        )
+        if status:
+          cleaned += len(matched)
+          continue
+      except Exception as error:
+        logger.warning(
+          "Expired compact batch cleanup retry individually app=%s count=%s: %s",
+          app_name,
+          len(chunk),
+          error,
+        )
+        matched = chunk
+
+      for item in matched:
+        try:
+          if await _delete_single_expired_compact_reservation(client, app_name, item):
+            cleaned += 1
+        except Exception as error:
+          logger.warning(
+            "Expired compact quota cleanup state update failed app=%s object=%s: %s",
+            app_name,
+            item.get("object_key"),
+            error,
+          )
+  return cleaned
+
+
 async def _cleanup_expired_compact_sessions_locked(
   app_name: str,
   client: Any,
+  *,
+  max_reclaim: int | None = None,
+  cleanup_finalized_orphans: bool = True,
 ) -> int:
-  """Abort expired compact sessions from the background authority worker.
+  """Abort and remove expired compact sessions via bounded Etcd range pages.
 
-  Multipart/init does not list sessions on the hot path. The only request-time
-  caller is compact admission after the live reservation counter is already at
-  the cap, so leaked expired sessions can be reclaimed without paying this cost
-  on every upload.
+  Multipart/init does not list sessions on the hot path. Request-time reclaim
+  only runs when the active reservation counter is at the cap, uses a bounded
+  page scan + ``max_reclaim`` budget so it never exceeds gRPC message limits or
+  stalls HTTP callers, while background reconciliation sweeps the full prefix
+  including expired finalized orphans that lacked an Etcd lease.
   """
   admission, _ = await _read_admission_state(app_name, client)
   if admission is None:
     return 0
   prefix = f"{_SESSION_PREFIX}/{app_name}/"
-  entries = await etcd_op.pull_from_etcd_by_prefix(prefix, client=client)
   now = utc_now()
   expired: list[dict] = []
-  for full_key, raw in entries.items():
-    if not isinstance(raw, dict):
-      continue
-    if int(raw.get("quota_generation") or 1) != _COMPACT_QUOTA_GENERATION:
-      continue
-    if bool(raw.get("quota_finalized")) or not _reservation_expired(raw, now):
-      continue
-    item = dict(raw)
-    item.setdefault("object_key", str(full_key).rsplit("/", 1)[-1])
-    expired.append(item)
+  finalized_orphans: list[tuple[str, int]] = []
+  async for page in etcd_op.iter_etcd_prefix_pages(
+    prefix,
+    client=client,
+    page_size=200,
+    ignore_invalid_json=True,
+  ):
+    for full_key, raw, lease_id, mod_revision in page:
+      if not isinstance(raw, dict):
+        continue
+      if int(raw.get("quota_generation") or 1) != _COMPACT_QUOTA_GENERATION:
+        continue
+      if not _reservation_expired(raw, now):
+        continue
+      if bool(raw.get("quota_finalized")):
+        if cleanup_finalized_orphans and lease_id == 0:
+          finalized_orphans.append((str(full_key), mod_revision))
+        continue
+      item = dict(raw)
+      item.setdefault("object_key", str(full_key).rsplit("/", 1)[-1])
+      expired.append(item)
+      if max_reclaim is not None and len(expired) >= max_reclaim:
+        break
+    if max_reclaim is not None and len(expired) >= max_reclaim:
+      break
+
+  if finalized_orphans:
+    await _delete_finalized_orphan_keys(client, finalized_orphans)
   if not expired:
     return 0
 
   aborted = await _cleanup_minio_reservations(app_name, expired)
-  cleaned = 0
-  for data in aborted:
-    reservation = _reservation_from_dict(app_name, data)
-    try:
-      # The cleanup path intentionally accepts an already-expired session;
-      # ``record_aborted_session`` validates the normal client-facing expiry
-      # window and would reject this maintenance operation.
-      await finalize_aborted_session(client, reservation)
-      cleaned += 1
-    except Exception as error:
-      logger.warning(
-        "Expired compact quota cleanup state update failed app=%s object=%s: %s",
-        app_name,
-        reservation.object_key,
-        error,
-      )
-  return cleaned
+  return await _delete_expired_compact_batch(client, app_name, aborted)
 
 
 async def _delete_session_if_matches(
@@ -1148,11 +1501,25 @@ async def _reserve_upload_compact(
       1,
     ):
       # Compact init never lists sessions on the hot path. If the counter is
-      # already at the cap, reclaim expired compact sessions once so leaked
-      # stress-test or crashed-client reservations do not block every caller.
+      # already at the cap, reclaim a bounded batch of expired compact sessions
+      # once under a per-app singleflight lock so leaked reservations do not
+      # block callers or stampede Etcd/MinIO.
       if not reclaimed:
         reclaimed = True
-        cleaned = await _cleanup_expired_compact_sessions_locked(app_name, client)
+        async with _cleanup_app_lock(app_name):
+          latest_admission, _ = await _read_admission_state(app_name, client)
+          if (
+            latest_admission is not None
+            and _admission_reservation_count(latest_admission)
+            < max(int(settings.APPLICATION_QUOTA_MAX_ACTIVE_RESERVATIONS), 1)
+          ):
+            continue
+          cleaned = await _cleanup_expired_compact_sessions_locked(
+            app_name,
+            client,
+            max_reclaim=25,
+            cleanup_finalized_orphans=False,
+          )
         if cleaned:
           continue
       raise CustomException(
@@ -1399,9 +1766,16 @@ async def reserve_upload(
         block_percent=block_percent,
         client=client,
       )
-    except (EtcdAdmissionUnavailable, CustomException) as error:
+    except (EtcdAdmissionUnavailable, CustomException, TimeoutError, *_etcd_error_types()) as error:
+      if isinstance(error, CustomException) and not _should_use_application_quota_fallback(error):
+        raise
       if not _should_use_application_quota_fallback(error):
         raise
+      logger.warning(
+        "Etcd 紧凑准入不可用，回退到应用配额字段预留 app=%s error=%s",
+        app_name,
+        type(error).__name__,
+      )
       return await _reserve_upload_from_application(
         app_name=app_name,
         api_key_id=api_key_id,
@@ -1530,53 +1904,58 @@ async def activate_reservation(
     )
   if reservation.quota_generation == _COMPACT_QUOTA_GENERATION:
     own_client = client is None
-    if own_client:
-      client = await etcd_op.get_etcd_client()
     try:
-      key = _session_key(app_name, reservation.object_key)
-      for attempt in range(etcd_op.CAS_MAX_RETRIES):
-        session, revision = await _read_dict_with_rev(key, client)
-        if revision is None or not isinstance(session, dict):
-          raise CustomException(ErrorDesc.STATUS_ERR, "上传预留不存在或已过期")
-        if (
-          str(session.get("app_name") or "") != app_name
-          or str(session.get("api_key_id") or "") != reservation.api_key_id
-          or str(session.get("object_key") or "") != reservation.object_key
-          or int(session.get("quota_generation") or 1) != _COMPACT_QUOTA_GENERATION
-        ):
-          raise CustomException(ErrorDesc.STATUS_ERR, "上传预留不存在或已过期")
-        status = str(session.get("status") or "")
-        current_upload_id = str(session.get("upload_id") or "")
-        if status == "active" and current_upload_id == upload_id:
-          return UploadReservation(
-            **{
-              **reservation.__dict__,
-              "upload_id": upload_id,
-              "expires_at": _parse_datetime(session.get("expires_at")) or expires_at,
-              "status": "active",
-            }
-          )
-        if status != "initializing" or current_upload_id:
-          raise CustomException(ErrorDesc.STATUS_ERR, "上传预留当前状态不允许激活")
-        updated = dict(session)
-        updated.update({
-          "upload_id": upload_id,
-          "status": "active",
-          "expires_at": expires_at.isoformat(),
-        })
-        if await _cas_put_many(client, [(key, updated, revision, None)]):
-          return UploadReservation(
-            **{
-              **reservation.__dict__,
-              "upload_id": upload_id,
-              "expires_at": expires_at,
-              "status": "active",
-            }
-          )
-        await asyncio.sleep(0.05 * (attempt + 1))
-      raise RuntimeError("无法激活上传配额预留")
+      with _etcd_timeout_scope(_etcd_operation_timeout_seconds()):
+        if own_client:
+          client = await _await_etcd(etcd_op.get_etcd_client())
+        key = _session_key(app_name, reservation.object_key)
+        for attempt in range(etcd_op.CAS_MAX_RETRIES):
+          session, revision = await _read_dict_with_rev(key, client)
+          if revision is None or not isinstance(session, dict):
+            raise CustomException(ErrorDesc.STATUS_ERR, "上传预留不存在或已过期")
+          if (
+            str(session.get("app_name") or "") != app_name
+            or str(session.get("api_key_id") or "") != reservation.api_key_id
+            or str(session.get("object_key") or "") != reservation.object_key
+            or int(session.get("quota_generation") or 1) != _COMPACT_QUOTA_GENERATION
+          ):
+            raise CustomException(ErrorDesc.STATUS_ERR, "上传预留不存在或已过期")
+          status = str(session.get("status") or "")
+          current_upload_id = str(session.get("upload_id") or "")
+          if status == "active" and current_upload_id == upload_id:
+            return UploadReservation(
+              **{
+                **reservation.__dict__,
+                "upload_id": upload_id,
+                "expires_at": _parse_datetime(session.get("expires_at")) or expires_at,
+                "status": "active",
+              }
+            )
+          if status != "initializing" or current_upload_id:
+            raise CustomException(ErrorDesc.STATUS_ERR, "上传预留当前状态不允许激活")
+          updated = dict(session)
+          updated.update({
+            "upload_id": upload_id,
+            "status": "active",
+            "expires_at": expires_at.isoformat(),
+          })
+          if await _cas_put_many(client, [(key, updated, revision, None)]):
+            return UploadReservation(
+              **{
+                **reservation.__dict__,
+                "upload_id": upload_id,
+                "expires_at": expires_at,
+                "status": "active",
+              }
+            )
+          await asyncio.sleep(0.05 * (attempt + 1))
+        raise RuntimeError("无法激活上传配额预留")
+    except CustomException:
+      raise
+    except (EtcdAdmissionUnavailable, TimeoutError, RuntimeError, *_etcd_error_types()) as error:
+      raise _session_etcd_error(error, "跨节点上传会话激活失败，请稍后重试") from error
     finally:
-      if own_client:
+      if own_client and client is not None:
         await client.close()
 
   session = {
@@ -1619,11 +1998,20 @@ async def activate_reservation(
         })
         return state
 
-      await etcd_op.merge_update_etcd_key(
-        _state_key(app_name),
-        mutator,
-        client=client,
+      await _await_etcd(
+        etcd_op.merge_update_etcd_key(
+          _state_key(app_name),
+          mutator,
+          client=client,
+        ),
+        timeout=_etcd_operation_timeout_seconds(),
       )
+    except (EtcdAdmissionUnavailable, TimeoutError, RuntimeError, *_etcd_error_types()) as error:
+      try:
+        await _delete_key(_session_key(app_name, reservation.object_key), client)
+      except Exception:
+        pass
+      raise _session_etcd_error(error, "跨节点上传会话激活失败，请稍后重试") from error
     except Exception:
       try:
         await _delete_key(_session_key(app_name, reservation.object_key), client)
@@ -1646,74 +2034,81 @@ async def cancel_reservation(
   client: Any = None,
 ) -> None:
   if reservation.quota_generation == _APPLICATION_FALLBACK_GENERATION:
-    _FALLBACK_SESSIONS.pop(
-      _session_key(reservation.app_name, reservation.object_key),
-      None,
-    )
+    async with _fallback_session_lock():
+      _FALLBACK_SESSIONS.pop(
+        _session_key(reservation.app_name, reservation.object_key),
+        None,
+      )
     return
   if reservation.quota_generation == _COMPACT_QUOTA_GENERATION:
     own_client = client is None
-    if own_client:
-      client = await etcd_op.get_etcd_client()
     try:
-      state_key = _admission_state_key(reservation.app_name)
-      session_key = _session_key(reservation.app_name, reservation.object_key)
-      for attempt in range(etcd_op.CAS_MAX_RETRIES):
-        admission, admission_revision = await _read_admission_state(
-          reservation.app_name,
-          client,
-        )
-        session, session_revision = await _read_dict_with_rev(session_key, client)
-        if admission is None or admission_revision is None:
-          return
-        if session_revision is None or not isinstance(session, dict):
-          return
-        if (
-          str(session.get("api_key_id") or "") != reservation.api_key_id
-          or str(session.get("object_key") or "") != reservation.object_key
-          or int(session.get("quota_generation") or 1) != _COMPACT_QUOTA_GENERATION
-        ):
-          return
-        if bool(session.get("quota_finalized")):
-          return
-        updated_admission = dict(admission)
-        updated_admission["compact_reserved_bytes"] = max(
-          int(updated_admission.get("compact_reserved_bytes") or 0)
-          - reservation.declared_size_bytes,
-          0,
-        )
-        updated_admission["compact_reservation_count"] = max(
-          int(updated_admission.get("compact_reservation_count") or 0) - 1,
-          0,
-        )
-        updated_admission["reserved_bytes"] = max(
-          int(updated_admission.get("legacy_reserved_bytes") or 0)
-          + int(updated_admission["compact_reserved_bytes"]),
-          0,
-        )
-        updated_admission["reservation_count"] = max(
-          int(updated_admission.get("legacy_reservation_count") or 0)
-          + int(updated_admission["compact_reservation_count"]),
-          0,
-        )
-        terminal = dict(session)
-        terminal.update({
-          "status": "cancelled",
-          "quota_finalized": True,
-          "expires_at": _new_expiry().isoformat(),
-        })
-        if await _cas_put_many(
-          client,
-          [
-            (state_key, updated_admission, admission_revision, None),
-            (session_key, terminal, session_revision, None),
-          ],
-        ):
-          return
-        await asyncio.sleep(0.05 * (attempt + 1))
-      raise RuntimeError("无法释放上传配额预留")
+      with _etcd_timeout_scope(_etcd_operation_timeout_seconds()):
+        if own_client:
+          client = await _await_etcd(etcd_op.get_etcd_client())
+        state_key = _admission_state_key(reservation.app_name)
+        session_key = _session_key(reservation.app_name, reservation.object_key)
+        for attempt in range(etcd_op.CAS_MAX_RETRIES):
+          admission, admission_revision = await _read_admission_state(
+            reservation.app_name,
+            client,
+          )
+          session, session_revision = await _read_dict_with_rev(session_key, client)
+          if admission is None or admission_revision is None:
+            return
+          if session_revision is None or not isinstance(session, dict):
+            return
+          if (
+            str(session.get("api_key_id") or "") != reservation.api_key_id
+            or str(session.get("object_key") or "") != reservation.object_key
+            or int(session.get("quota_generation") or 1) != _COMPACT_QUOTA_GENERATION
+          ):
+            return
+          if bool(session.get("quota_finalized")):
+            return
+          updated_admission = dict(admission)
+          updated_admission["compact_reserved_bytes"] = max(
+            int(updated_admission.get("compact_reserved_bytes") or 0)
+            - reservation.declared_size_bytes,
+            0,
+          )
+          updated_admission["compact_reservation_count"] = max(
+            int(updated_admission.get("compact_reservation_count") or 0) - 1,
+            0,
+          )
+          updated_admission["reserved_bytes"] = max(
+            int(updated_admission.get("legacy_reserved_bytes") or 0)
+            + int(updated_admission["compact_reserved_bytes"]),
+            0,
+          )
+          updated_admission["reservation_count"] = max(
+            int(updated_admission.get("legacy_reservation_count") or 0)
+            + int(updated_admission["compact_reservation_count"]),
+            0,
+          )
+          terminal = dict(session)
+          terminal.update({
+            "status": "cancelled",
+            "quota_finalized": True,
+            "expires_at": _terminal_expiry().isoformat(),
+          })
+          lease = await _new_session_lease(client, ttl_seconds=_terminal_ttl_seconds())
+          if await _cas_put_many(
+            client,
+            [
+              (state_key, updated_admission, admission_revision, None),
+              (session_key, terminal, session_revision, lease),
+            ],
+          ):
+            return
+          await asyncio.sleep(0.05 * (attempt + 1))
+        raise RuntimeError("无法释放上传配额预留")
+    except CustomException:
+      raise
+    except (EtcdAdmissionUnavailable, TimeoutError, RuntimeError, *_etcd_error_types()) as error:
+      raise _session_etcd_error(error, "跨节点上传配额释放失败，请稍后重试") from error
     finally:
-      if own_client:
+      if own_client and client is not None:
         await client.close()
 
   async with application_quota_lock(reservation.app_name) as client:
@@ -1771,7 +2166,7 @@ async def get_upload_session(
 ) -> UploadReservation:
   """Read an active upload session after validating its full ownership."""
   session = _validate_session(
-    dict(await _read_dict(_session_key(app_name, object_key), client)),
+    dict(await _read_session_dict(_session_key(app_name, object_key), client)),
     app_name=app_name,
     api_key_id=api_key_id,
     object_key=object_key,
@@ -1802,26 +2197,32 @@ async def _touch_state_reservation(
     return
   if reservation.quota_generation == _COMPACT_QUOTA_GENERATION:
     key = _session_key(reservation.app_name, reservation.object_key)
-    for attempt in range(etcd_op.CAS_MAX_RETRIES):
-      session, revision = await _read_dict_with_rev(key, client)
-      if revision is None or not isinstance(session, dict):
-        raise CustomException(ErrorDesc.STATUS_ERR, "上传预留不存在或已过期")
-      _validate_identity(
-        session,
-        api_key_id=reservation.api_key_id,
-        object_key=reservation.object_key,
-        upload_id=reservation.upload_id,
-      )
-      if str(session.get("status") or "") == "cleanup_pending":
-        raise CustomException(
-          ErrorDesc.STATUS_ERR,
-          "上传预留已进入过期清理，不能继续上传",
-        )
-      session["expires_at"] = expires_at.isoformat()
-      if await _cas_put_many(client, [(key, session, revision, None)]):
-        return
-      await asyncio.sleep(0.05 * (attempt + 1))
-    raise RuntimeError("无法续期上传会话")
+    try:
+      with _etcd_timeout_scope(_etcd_operation_timeout_seconds()):
+        for attempt in range(etcd_op.CAS_MAX_RETRIES):
+          session, revision = await _read_dict_with_rev(key, client)
+          if revision is None or not isinstance(session, dict):
+            raise CustomException(ErrorDesc.STATUS_ERR, "上传预留不存在或已过期")
+          _validate_identity(
+            session,
+            api_key_id=reservation.api_key_id,
+            object_key=reservation.object_key,
+            upload_id=reservation.upload_id,
+          )
+          if str(session.get("status") or "") == "cleanup_pending":
+            raise CustomException(
+              ErrorDesc.STATUS_ERR,
+              "上传预留已进入过期清理，不能继续上传",
+            )
+          session["expires_at"] = expires_at.isoformat()
+          if await _cas_put_many(client, [(key, session, revision, None)]):
+            return
+          await asyncio.sleep(0.05 * (attempt + 1))
+      raise RuntimeError("无法续期上传会话")
+    except CustomException:
+      raise
+    except (EtcdAdmissionUnavailable, TimeoutError, RuntimeError, *_etcd_error_types()) as error:
+      raise _session_etcd_error(error, "跨节点上传会话续期失败，请稍后重试") from error
 
   def mutator(raw: dict) -> dict:
     state = _normalize_state(raw)
@@ -1842,11 +2243,19 @@ async def _touch_state_reservation(
     stored["expires_at"] = expires_at.isoformat()
     return state
 
-  await etcd_op.merge_update_etcd_key(
-    _state_key(reservation.app_name),
-    mutator,
-    client=client,
-  )
+  try:
+    await _await_etcd(
+      etcd_op.merge_update_etcd_key(
+        _state_key(reservation.app_name),
+        mutator,
+        client=client,
+      ),
+      timeout=_etcd_operation_timeout_seconds(),
+    )
+  except CustomException:
+    raise
+  except (EtcdAdmissionUnavailable, TimeoutError, RuntimeError, *_etcd_error_types()) as error:
+    raise _session_etcd_error(error, "跨节点上传会话续期失败，请稍后重试") from error
 
 
 async def prepare_part(
@@ -1948,10 +2357,14 @@ async def rollback_part(
   part_number: int,
 ) -> None:
   reservation = prepared.reservation
-  current = await _read_dict(
-    _session_key(reservation.app_name, reservation.object_key),
-    client,
-  )
+  try:
+    with _etcd_timeout_scope(_etcd_operation_timeout_seconds()):
+      current = await _read_dict(
+        _session_key(reservation.app_name, reservation.object_key),
+        client,
+      )
+  except (EtcdAdmissionUnavailable, TimeoutError, *_etcd_error_types()):
+    return
   if not current:
     return
 
@@ -1999,7 +2412,7 @@ async def prepare_completion(
   prepared: dict[str, Any] = {}
   completed_result: dict[str, Any] | None = None
   recovering = False
-  current = await _read_dict(_session_key(app_name, object_key), client)
+  current = await _read_session_dict(_session_key(app_name, object_key), client)
   validated = _validate_session(
     dict(current),
     app_name=app_name,
@@ -2010,7 +2423,7 @@ async def prepare_completion(
   )
   already_completed = validated["status"] == "completed"
   terminal_lease = (
-    await _new_session_lease(client)
+    await _new_session_lease(client, ttl_seconds=_terminal_ttl_seconds())
     if already_completed
     else None
   )
@@ -2060,7 +2473,7 @@ async def prepare_completion(
       allowed_statuses={"active", "completing", "completed"},
     )
     if session["status"] == "completed":
-      session["expires_at"] = expires_at.isoformat()
+      session["expires_at"] = _terminal_expiry().isoformat()
       completed_result = dict(session.get("result") or {})
       prepared.clear()
       prepared.update(session)
@@ -2106,7 +2519,7 @@ async def record_completed_session(
   reservation: UploadReservation,
   result: dict[str, Any],
 ) -> None:
-  lease = await _new_session_lease(client)
+  lease = await _new_session_lease(client, ttl_seconds=_terminal_ttl_seconds())
 
   def mutator(raw: dict) -> dict:
     session = _validate_session(
@@ -2119,7 +2532,7 @@ async def record_completed_session(
     )
     session["status"] = "completed"
     session["result"] = dict(result)
-    session["expires_at"] = _new_expiry().isoformat()
+    session["expires_at"] = _terminal_expiry().isoformat()
     return session
 
   await _merge_quota_session(
@@ -2140,72 +2553,78 @@ async def _finalize_compact_reservation(
   state_key = _admission_state_key(reservation.app_name)
   session_key = _session_key(reservation.app_name, reservation.object_key)
   now = utc_now()
-  for attempt in range(etcd_op.CAS_MAX_RETRIES):
-    admission, admission_revision = await _read_admission_state(
-      reservation.app_name,
-      client,
-    )
-    session, session_revision = await _read_dict_with_rev(session_key, client)
-    if admission is None or admission_revision is None:
-      raise CustomException(ErrorDesc.SYNC_FAILED, _QUOTA_AGGREGATE_NOT_READY_REASON)
-    if session_revision is None or not isinstance(session, dict):
-      raise CustomException(ErrorDesc.STATUS_ERR, "上传会话不存在或已过期")
-    _validate_identity(
-      session,
-      api_key_id=reservation.api_key_id,
-      object_key=reservation.object_key,
-      upload_id=reservation.upload_id,
-    )
-    if int(session.get("quota_generation") or 1) != _COMPACT_QUOTA_GENERATION:
-      raise CustomException(ErrorDesc.STATUS_ERR, "上传会话不存在或已过期")
-    if bool(session.get("quota_finalized")):
-      return
+  try:
+    with _etcd_timeout_scope(_etcd_operation_timeout_seconds()):
+      for attempt in range(etcd_op.CAS_MAX_RETRIES):
+        admission, admission_revision = await _read_admission_state(
+          reservation.app_name,
+          client,
+        )
+        session, session_revision = await _read_dict_with_rev(session_key, client)
+        if admission is None or admission_revision is None:
+          raise CustomException(ErrorDesc.SYNC_FAILED, _QUOTA_AGGREGATE_NOT_READY_REASON)
+        if session_revision is None or not isinstance(session, dict):
+          raise CustomException(ErrorDesc.STATUS_ERR, "上传会话不存在或已过期")
+        _validate_identity(
+          session,
+          api_key_id=reservation.api_key_id,
+          object_key=reservation.object_key,
+          upload_id=reservation.upload_id,
+        )
+        if int(session.get("quota_generation") or 1) != _COMPACT_QUOTA_GENERATION:
+          raise CustomException(ErrorDesc.STATUS_ERR, "上传会话不存在或已过期")
+        if bool(session.get("quota_finalized")):
+          return
 
-    updated_admission = dict(admission)
-    updated_admission["compact_reserved_bytes"] = max(
-      int(updated_admission.get("compact_reserved_bytes") or 0)
-      - reservation.declared_size_bytes,
-      0,
-    )
-    updated_admission["compact_reservation_count"] = max(
-      int(updated_admission.get("compact_reservation_count") or 0) - 1,
-      0,
-    )
-    updated_admission["reserved_bytes"] = (
-      int(updated_admission.get("legacy_reserved_bytes") or 0)
-      + int(updated_admission["compact_reserved_bytes"])
-    )
-    updated_admission["reservation_count"] = (
-      int(updated_admission.get("legacy_reservation_count") or 0)
-      + int(updated_admission["compact_reservation_count"])
-    )
-    if completed:
-      updated_admission["observed_usage_bytes"] = (
-        max(int(updated_admission.get("observed_usage_bytes") or 0), 0)
-        + reservation.declared_size_bytes
-      )
-      updated_admission["active_usage_bytes"] = (
-        max(int(updated_admission.get("active_usage_bytes") or 0), 0)
-        + reservation.declared_size_bytes
-      )
-      updated_admission["logical_usage_initialized"] = True
-      updated_admission["observed_usage_updated_at"] = now.isoformat()
-    terminal = dict(session)
-    if not completed:
-      terminal["status"] = "aborted"
-    terminal["quota_finalized"] = True
-    terminal["expires_at"] = _new_expiry(now).isoformat()
-    lease = await _new_session_lease(client)
-    if await _cas_put_many(
-      client,
-      [
-        (state_key, _normalize_admission_state(updated_admission), admission_revision, None),
-        (session_key, terminal, session_revision, lease),
-      ],
-    ):
-      return
-    await asyncio.sleep(0.05 * (attempt + 1))
-  raise RuntimeError("无法完成上传配额状态提交")
+        updated_admission = dict(admission)
+        updated_admission["compact_reserved_bytes"] = max(
+          int(updated_admission.get("compact_reserved_bytes") or 0)
+          - reservation.declared_size_bytes,
+          0,
+        )
+        updated_admission["compact_reservation_count"] = max(
+          int(updated_admission.get("compact_reservation_count") or 0) - 1,
+          0,
+        )
+        updated_admission["reserved_bytes"] = (
+          int(updated_admission.get("legacy_reserved_bytes") or 0)
+          + int(updated_admission["compact_reserved_bytes"])
+        )
+        updated_admission["reservation_count"] = (
+          int(updated_admission.get("legacy_reservation_count") or 0)
+          + int(updated_admission["compact_reservation_count"])
+        )
+        if completed:
+          updated_admission["observed_usage_bytes"] = (
+            max(int(updated_admission.get("observed_usage_bytes") or 0), 0)
+            + reservation.declared_size_bytes
+          )
+          updated_admission["active_usage_bytes"] = (
+            max(int(updated_admission.get("active_usage_bytes") or 0), 0)
+            + reservation.declared_size_bytes
+          )
+          updated_admission["logical_usage_initialized"] = True
+          updated_admission["observed_usage_updated_at"] = now.isoformat()
+        terminal = dict(session)
+        if not completed:
+          terminal["status"] = "aborted"
+        terminal["quota_finalized"] = True
+        terminal["expires_at"] = _terminal_expiry(now).isoformat()
+        lease = await _new_session_lease(client, ttl_seconds=_terminal_ttl_seconds())
+        if await _cas_put_many(
+          client,
+          [
+            (state_key, _normalize_admission_state(updated_admission), admission_revision, None),
+            (session_key, terminal, session_revision, lease),
+          ],
+        ):
+          return
+        await asyncio.sleep(0.05 * (attempt + 1))
+    raise RuntimeError("无法完成上传配额状态提交")
+  except CustomException:
+    raise
+  except (EtcdAdmissionUnavailable, TimeoutError, RuntimeError, *_etcd_error_types()) as error:
+    raise _session_etcd_error(error, "跨节点上传配额状态提交失败，请稍后重试") from error
 
 
 async def finalize_completed_session(
@@ -2357,7 +2776,7 @@ async def prepare_abort(
   prepared: dict[str, Any] = {}
   already_aborted = False
   recovering = False
-  current = await _read_dict(_session_key(app_name, object_key), client)
+  current = await _read_session_dict(_session_key(app_name, object_key), client)
   validated = _validate_session(
     dict(current),
     app_name=app_name,
@@ -2377,7 +2796,7 @@ async def prepare_abort(
       "仍有分片正在上传，请稍后再中止上传",
     )
   terminal_lease = (
-    await _new_session_lease(client)
+    await _new_session_lease(client, ttl_seconds=_terminal_ttl_seconds())
     if initially_aborted
     else None
   )
@@ -2402,7 +2821,9 @@ async def prepare_abort(
     )
     already_aborted = session["status"] == "aborted"
     recovering = session["status"] == "aborting"
-    session["expires_at"] = expires_at.isoformat()
+    session["expires_at"] = (
+      _terminal_expiry() if already_aborted else expires_at
+    ).isoformat()
     if already_aborted:
       prepared.clear()
       prepared.update(session)
@@ -2448,7 +2869,7 @@ async def restore_aborted_session(client: Any, reservation: UploadReservation) -
 
 
 async def record_aborted_session(client: Any, reservation: UploadReservation) -> None:
-  lease = await _new_session_lease(client)
+  lease = await _new_session_lease(client, ttl_seconds=_terminal_ttl_seconds())
 
   def mutator(raw: dict) -> dict:
     session = _validate_session(
@@ -2460,7 +2881,7 @@ async def record_aborted_session(client: Any, reservation: UploadReservation) ->
       allowed_statuses={"active", "completing", "aborting", "aborted"},
     )
     session["status"] = "aborted"
-    session["expires_at"] = _new_expiry().isoformat()
+    session["expires_at"] = _terminal_expiry().isoformat()
     return session
 
   await _merge_quota_session(

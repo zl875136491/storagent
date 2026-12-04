@@ -1,7 +1,9 @@
 import asyncio
+import json
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from bson import ObjectId
 
 import pytest
@@ -2817,3 +2819,318 @@ async def test_minio_server_aliases_use_stable_region_names(monkeypatch):
     "beijing",
     "legacy-alias",
   ]
+
+
+@pytest.mark.asyncio
+async def test_compact_cleanup_deletes_expired_sessions_and_finalized_orphans(
+  monkeypatch,
+  quota_etcd,
+):
+  monkeypatch.setattr(files_quota.settings, "APPLICATION_QUOTA_MAX_ACTIVE_RESERVATIONS", 2)
+  expired_at = (utc_now() - timedelta(minutes=10)).isoformat()
+  await _seed_compact_admission(
+    quota_etcd,
+    app_name="compact-app",
+    quota_bytes=1000,
+    active_usage_bytes=0,
+    compact_reserved_bytes=40,
+    compact_reservation_count=4,
+  )
+  client = _FakeEtcd(quota_etcd)
+  for idx in range(4):
+    await etcd_op.push_to_etcd(
+      f"quota/uploads/compact-app/expired-{idx}",
+      {
+        "version": 1,
+        "quota_generation": 2,
+        "app_name": "compact-app",
+        "api_key_id": "key-owner",
+        "object_key": f"expired-{idx}",
+        "upload_id": "",
+        "source_server": "beijing",
+        "declared_size_bytes": 10,
+        "status": "initializing",
+        "parts": {},
+        "quota_finalized": False,
+        "created_at": expired_at,
+        "expires_at": expired_at,
+      },
+      client=client,
+    )
+  # Historical bug: finalized rows with lease_id == 0 stay in Etcd forever unless swept.
+  await etcd_op.push_to_etcd(
+    "quota/uploads/compact-app/orphan-done",
+    {
+      "version": 1,
+      "quota_generation": 2,
+      "app_name": "compact-app",
+      "api_key_id": "key-owner",
+      "object_key": "orphan-done",
+      "upload_id": "u-done",
+      "source_server": "beijing",
+      "declared_size_bytes": 10,
+      "status": "completed",
+      "parts": {},
+      "quota_finalized": True,
+      "created_at": expired_at,
+      "expires_at": expired_at,
+    },
+    client=client,
+  )
+
+  # Bounded reclaim skips finalized orphans and limits active deletes per init call.
+  reclaimed = await files_quota._cleanup_expired_compact_sessions_locked(
+    "compact-app",
+    client,
+    max_reclaim=2,
+    cleanup_finalized_orphans=False,
+  )
+  assert reclaimed == 2
+  assert await _read_quota_key(quota_etcd, "quota/uploads/compact-app/orphan-done")
+  admission = await _read_quota_key(quota_etcd, "quota/admission/apps/compact-app")
+  assert admission["compact_reservation_count"] == 2
+  assert admission["compact_reserved_bytes"] == 20
+
+  # Background reconcile sweeps remaining expired reservations and lease=0 orphans.
+  monkeypatch.setattr(files_quota, "_reconcile_state_locked", AsyncMock(return_value=(files_quota._normalize_state({}), [])))
+  result = await files_quota.reconcile_usage_aggregate(
+    "compact-app",
+    observed_usage=0,
+    quota_bytes=1000,
+  )
+  assert result["cleaned_reservation_count"] == 2
+  assert await _read_quota_key(quota_etcd, "quota/uploads/compact-app/orphan-done") == {}
+  for idx in range(4):
+    assert await _read_quota_key(quota_etcd, f"quota/uploads/compact-app/expired-{idx}") == {}
+  admission = await _read_quota_key(quota_etcd, "quota/admission/apps/compact-app")
+  assert admission["compact_reservation_count"] == 0
+  assert admission["compact_reserved_bytes"] == 0
+
+
+@pytest.mark.asyncio
+async def test_compact_reserve_falls_back_when_etcd_raises_client_error(
+  monkeypatch,
+  quota_etcd,
+):
+  from aetcd import exceptions as aetcd_exceptions
+
+  files_quota.reset_application_fallback_sessions()
+  await _seed_compact_admission(
+    quota_etcd,
+    app_name="compact-app",
+    quota_bytes=1000,
+    compact_reserved_bytes=100,
+    compact_reservation_count=1000,
+  )
+
+  async def oversized_grpc(*_args, **_kwargs):
+    raise aetcd_exceptions.ClientError("Stream removed (CLIENT: Received message larger than max)")
+
+  monkeypatch.setattr(files_quota, "_cleanup_expired_compact_sessions_locked", oversized_grpc)
+  monkeypatch.setattr(
+    files_quota,
+    "_application_quota_fields",
+    AsyncMock(return_value=(1000, 100)),
+  )
+
+  reservation = await files_quota.reserve_upload(
+    app_name="compact-app",
+    api_key_id="key-owner",
+    object_key="obj-fallback",
+    source_server="beijing",
+    declared_size_bytes=50,
+    use_compact_admission=True,
+  )
+  assert reservation.quota_generation == files_quota._APPLICATION_FALLBACK_GENERATION
+  assert files_quota.has_fallback_session("compact-app", "obj-fallback") is True
+  files_quota.reset_application_fallback_sessions()
+
+
+@pytest.mark.asyncio
+async def test_fallback_session_completes_lifecycle_without_etcd_locks(monkeypatch):
+  files_quota.reset_application_fallback_sessions()
+
+  async def etcd_down(*_args, **_kwargs):
+    raise files_quota.EtcdAdmissionUnavailable("etcd stalled")
+
+  @asynccontextmanager
+  async def broken_lock(*_args, **_kwargs):
+    raise AssertionError("fallback sessions must not wait on Etcd distributed locks")
+    yield  # pragma: no cover
+
+  monkeypatch.setattr(etcd_op, "get_etcd_client", etcd_down)
+  monkeypatch.setattr(files_quota, "application_quota_lock", broken_lock)
+  monkeypatch.setattr(files_quota, "upload_part_lock", broken_lock)
+  monkeypatch.setattr(
+    files_quota,
+    "_application_quota_fields",
+    AsyncMock(return_value=(10_000, 0)),
+  )
+  monkeypatch.setattr(files_quota, "_bump_application_quota_usage", AsyncMock())
+  monkeypatch.setattr(files_service, "_admission_block_percent", AsyncMock(return_value=100))
+  monkeypatch.setattr(files_service, "record_transfer", AsyncMock())
+  monkeypatch.setattr(files_service.files_crud, "upsert_completed_object", AsyncMock())
+  monkeypatch.setattr(files_service, "_upload_quota_warning", AsyncMock(return_value=None))
+
+  fake_minio = SimpleNamespace(
+    _create_multipart_upload=lambda *_args: "upload-fb-1",
+    _upload_part=lambda *_args: '"etag-1"',
+    _list_parts=lambda b, obj, *_args, **_kwargs: SimpleNamespace(
+      bucket_name=b,
+      object_name=obj,
+      parts=[SimpleNamespace(part_number=1, etag="etag-1", size=4, last_modified=None)],
+      part_number_marker=None,
+      next_part_number_marker=None,
+      is_truncated=False,
+    ),
+    _complete_multipart_upload=lambda *_args: SimpleNamespace(etag='"final-etag"', version_id="v1"),
+    _abort_multipart_upload=lambda *_args: None,
+  )
+  monkeypatch.setattr(
+    files_service,
+    "_get_minio_client_with_server",
+    AsyncMock(return_value=("beijing", fake_minio)),
+  )
+  monkeypatch.setattr(
+    files_service,
+    "_get_minio_client_for_server",
+    AsyncMock(return_value=fake_minio),
+  )
+
+  app_ctx = {"app_name": "test-app", "api_key_id": "key-owner"}
+  init_resp = await files_service.multipart_init(
+    app_ctx,
+    "application/octet-stream",
+    size_bytes=4,
+  )
+  assert files_quota.has_fallback_session("test-app", init_resp.object_key) is True
+
+  upload_file = SimpleNamespace(read=AsyncMock(return_value=b"abcd"))
+  part_resp = await files_service.multipart_upload_part(
+    app_ctx,
+    init_resp.object_key,
+    init_resp.upload_id,
+    1,
+    upload_file,
+  )
+  assert part_resp.etag == "etag-1"
+
+  list_resp = await files_service.multipart_list_parts(
+    app_ctx,
+    init_resp.object_key,
+    init_resp.upload_id,
+    None,
+  )
+  assert len(list_resp.parts) == 1
+
+  complete_resp = await files_service.multipart_complete(
+    app_ctx,
+    init_resp.upload_id,
+    init_resp.object_key,
+    [files_schema.MultipartPartItem(part_number=1, etag="etag-1")],
+  )
+  assert complete_resp.etag == '"final-etag"'
+
+  abort_init = await files_service.multipart_init(
+    app_ctx,
+    "application/octet-stream",
+    size_bytes=4,
+  )
+  abort_resp = await files_service.multipart_abort(
+    files_schema.MultipartAbortRequest(
+      upload_id=abort_init.upload_id,
+      object_key=abort_init.object_key,
+    ),
+    app_ctx,
+  )
+  assert abort_resp["aborted"] is True
+  files_quota.reset_application_fallback_sessions()
+
+
+@pytest.mark.asyncio
+async def test_session_reads_map_etcd_outage_to_503_not_missing_session(monkeypatch):
+  from aetcd import exceptions as aetcd_exceptions
+
+  for err in (
+    asyncio.TimeoutError("etcd timed out"),
+    aetcd_exceptions.ClientError("Stream removed"),
+  ):
+    async def fail_pull(*_args, _err=err, **_kwargs):
+      raise _err
+
+    monkeypatch.setattr(etcd_op, "pull_from_etcd_by_key", fail_pull)
+
+    for call_factory in (
+      lambda: files_quota.get_upload_session(
+        object(),
+        app_name="test-app",
+        api_key_id="key-owner",
+        object_key="obj-1",
+        upload_id="up-1",
+      ),
+      lambda: files_quota.prepare_completion(
+        object(),
+        app_name="test-app",
+        api_key_id="key-owner",
+        object_key="obj-1",
+        upload_id="up-1",
+        parts=[(1, "etag-1")],
+      ),
+      lambda: files_quota.prepare_abort(
+        object(),
+        app_name="test-app",
+        api_key_id="key-owner",
+        object_key="obj-1",
+        upload_id="up-1",
+      ),
+    ):
+      with pytest.raises(CustomException) as exc_info:
+        await call_factory()
+      assert exc_info.value.code == ErrorDesc.SYNC_FAILED.code
+      assert exc_info.value.status_code == 503
+
+  # Truly absent key must still map to 400 INVALID_PARAMS.
+  monkeypatch.setattr(etcd_op, "pull_from_etcd_by_key", AsyncMock(return_value={}))
+  with pytest.raises(CustomException) as exc_info:
+    await files_quota.prepare_completion(
+      object(),
+      app_name="test-app",
+      api_key_id="key-owner",
+      object_key="obj-1",
+      upload_id="up-1",
+      parts=[(1, "etag-1")],
+    )
+  assert exc_info.value.code == ErrorDesc.INVALID_PARAMS.code
+
+
+@pytest.mark.asyncio
+async def test_terminal_sessions_use_short_terminal_lease_ttl(monkeypatch, quota_etcd):
+  monkeypatch.setattr(files_quota.settings, "APPLICATION_QUOTA_RESERVATION_TTL_SECONDS", 86400)
+  monkeypatch.setattr(files_quota.settings, "APPLICATION_QUOTA_TERMINAL_SESSION_TTL_SECONDS", 300)
+
+  lease_ttls = []
+  client = _FakeEtcd(quota_etcd)
+  orig_lease = client.lease
+
+  async def recording_lease(ttl):
+    lease_ttls.append(ttl)
+    return await orig_lease(ttl)
+
+  monkeypatch.setattr(client, "lease", recording_lease)
+
+  await _seed_compact_admission(quota_etcd, app_name="compact-app", quota_bytes=1000)
+  res = await files_quota.reserve_upload(
+    app_name="compact-app",
+    api_key_id="key-owner",
+    object_key="obj-term",
+    source_server="beijing",
+    declared_size_bytes=10,
+    use_compact_admission=True,
+    client=client,
+  )
+  await files_quota.cancel_reservation(res, client=client)
+  assert lease_ttls[-1] == 300
+  session = await _read_quota_key(quota_etcd, "quota/uploads/compact-app/obj-term")
+  assert session["status"] == "cancelled"
+  expires_at = datetime.fromisoformat(session["expires_at"])
+  assert (expires_at - utc_now()).total_seconds() <= 305

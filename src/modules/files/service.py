@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 import io
 import weakref
 from typing import Any, Callable, Optional, List
@@ -22,6 +23,26 @@ from src.modules.usage.service import record_transfer
 _READ_CHUNK = 1024 * 1024
 _QUOTA_EXCEEDED_REASON = "APP 存储超出限额，请联系管理员处理"
 _upload_part_semaphores = weakref.WeakKeyDictionary()
+
+
+@asynccontextmanager
+async def _session_quota_guard(
+  app_name: str,
+  object_key: str,
+  *,
+  part_number: int | None = None,
+):
+  if files_quota.has_fallback_session(app_name, object_key):
+    async with files_quota.fallback_session_client() as quota_client:
+      yield quota_client
+    return
+  lock_cm = (
+    files_quota.upload_part_lock(app_name, object_key, part_number)
+    if part_number is not None
+    else files_quota.application_quota_lock(app_name)
+  )
+  async with lock_cm as quota_client:
+    yield quota_client
 
 
 async def _upload_quota_warning(
@@ -304,10 +325,10 @@ async def multipart_upload_part(
 
   max_part_bytes = max(int(settings.APPLICATION_UPLOAD_MAX_PART_BYTES), 1)
   async with _upload_part_semaphore():
-    async with files_quota.upload_part_lock(
+    async with _session_quota_guard(
       app_name,
       key,
-      part_number,
+      part_number=part_number,
     ) as quota_client:
       reservation = await files_quota.get_upload_session(
         quota_client,
@@ -391,7 +412,7 @@ async def multipart_complete(
   # Mark the session completing under the app lock, then release it before
   # MinIO I/O. Holding the lock across complete serialized every object in the
   # same application and caused lock-wait STATUS_ERR under modest concurrency.
-  async with files_quota.application_quota_lock(app_name) as quota_client:
+  async with _session_quota_guard(app_name, key) as quota_client:
     prepared = await files_quota.prepare_completion(
       quota_client,
       app_name=app_name,
@@ -454,7 +475,7 @@ async def multipart_complete(
           prepared.reservation.declared_size_bytes,
         )
 
-  async with files_quota.application_quota_lock(app_name) as quota_client:
+  async with _session_quota_guard(app_name, key) as quota_client:
     if saved_result is None:
       if minio_error is not None and _is_no_such_upload(minio_error):
         await files_quota.record_aborted_session(
@@ -525,7 +546,7 @@ async def multipart_abort(body: files_schema.MultipartAbortRequest,
   api_key_id = str(app_context.get("api_key_id") or "")
   b = app_name
   object_key = body.object_key.strip()
-  async with files_quota.application_quota_lock(app_name) as quota_client:
+  async with _session_quota_guard(app_name, object_key) as quota_client:
     prepared = await files_quota.prepare_abort(
       quota_client,
       app_name=app_name,
@@ -567,7 +588,7 @@ async def multipart_list_parts(
   api_key_id = str(app_context.get("api_key_id") or "")
   b = app_name
   key = object_key.strip()
-  async with files_quota.application_quota_lock(app_name) as quota_client:
+  async with _session_quota_guard(app_name, key) as quota_client:
     reservation = await files_quota.get_upload_session(
       quota_client,
       app_name=app_name,

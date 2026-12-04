@@ -3,7 +3,7 @@ import asyncio
 import inspect
 import time
 from copy import deepcopy
-from typing import Any, Callable
+from typing import Any, AsyncIterator, Callable
 from loguru import logger
 from src.configs.configs import settings
 from fastapi import Request
@@ -51,6 +51,12 @@ def is_recoverable_etcd_pool_error(error: BaseException) -> bool:
     "socket closed",
     "unavailable",
     "statuscode.unavailable",
+    "deadline exceeded",
+    "statuscode.deadline_exceeded",
+    "channel closed",
+    "stream terminated",
+    "rst_stream",
+    "broken pipe",
     "connecterror",
     "goaway",
   )
@@ -99,8 +105,20 @@ def _is_runtime_etcd_key(key: str) -> bool:
   return key.startswith(_WATCH_IGNORED_PREFIXES)
 
 
+_ETCD_GRPC_OPTIONS: dict[str, int] = {
+  "grpc.max_receive_message_length": 64 * 1024 * 1024,
+  "grpc.keepalive_time_ms": 30000,
+  "grpc.keepalive_timeout_ms": 10000,
+  "grpc.keepalive_permit_without_calls": 1,
+}
+
+
 def _etcd_client_options() -> dict[str, Any]:
-  options: dict[str, Any] = {"host": settings.ETCD_HOST, "port": settings.ETCD_PORT}
+  options: dict[str, Any] = {
+    "host": settings.ETCD_HOST,
+    "port": settings.ETCD_PORT,
+    "options": dict(_ETCD_GRPC_OPTIONS),
+  }
   username = str(getattr(settings, "ETCD_USERNAME", "") or "")
   password = str(getattr(settings, "ETCD_PASSWORD", "") or "")
   if username or password:
@@ -514,25 +532,143 @@ async def push_to_etcd(
       await client.close()
 
 
-async def pull_from_etcd_by_prefix(
+async def _range_prefix_page(
+  client: Any,
+  cursor: bytes,
+  range_end: bytes,
+  *,
+  limit: int,
+):
+  """Fetch a bounded lexicographical page from Etcd without hitting 4 MiB limits."""
+  from aetcd import exceptions as aetcd_exceptions
+  from aetcd import rpc as aetcd_rpc
+
+  async def _call_once():
+    raw = getattr(client, "_inner", client)
+    await raw.connect()
+    request = aetcd_rpc.RangeRequest(
+      key=cursor,
+      range_end=range_end,
+      limit=max(int(limit), 1),
+      sort_order=aetcd_rpc.RangeRequest.ASCEND,
+      sort_target=aetcd_rpc.RangeRequest.KEY,
+    )
+    try:
+      return await raw.kvstub.Range(
+        request,
+        timeout=getattr(raw, "_timeout", None),
+        metadata=getattr(raw, "metadata", None),
+      )
+    except aetcd_rpc.AioRpcError as error:
+      aetcd_exceptions._handle_exception(error)
+
+  try:
+    return await _call_once()
+  except Exception as error:
+    if isinstance(client, _PooledEtcdClient) and is_recoverable_etcd_pool_error(error):
+      logger.warning("etcd 分页读取连接异常，重建请求路径连接: {}", error)
+      await refresh_shared_etcd_client()
+      return await _call_once()
+    raise
+
+
+async def iter_etcd_prefix_pages(
   prefix: str,
-  client: aetcd.Client | None = None):
+  client: aetcd.Client | None = None,
+  *,
+  page_size: int = 250,
+  ignore_invalid_json: bool = False,
+) -> AsyncIterator[list[tuple[str, Any, int, int]]]:
+  """Yield bounded pages of ``(full_key, parsed_value, lease_id, mod_revision)``."""
   if client is None:
     client = await get_etcd_client()
     should_close = True
   else:
     should_close = False
+
+  batch_limit = max(int(page_size), 1)
+  full_prefix = f"{ETCD_PREFIX}{prefix}".encode()
   try:
-    response = await client.get_prefix(f"{ETCD_PREFIX}{prefix}".encode())
-    data = {}
-    for kv in response.kvs:
-      value = kv.value.decode("utf-8")
-      json_value = json_loads(value)
-      data[kv.key.decode("utf-8")] = json_value
-    return data
+    raw_client = getattr(client, "_inner", client)
+    if hasattr(raw_client, "kvstub") and hasattr(raw_client, "connect"):
+      from aetcd import utils as aetcd_utils
+
+      range_end = aetcd_utils.prefix_range_end(full_prefix)
+      cursor = full_prefix
+      while True:
+        response = await _range_prefix_page(
+          client,
+          cursor,
+          range_end,
+          limit=batch_limit,
+        )
+        kvs = list(getattr(response, "kvs", None) or ())
+        if not kvs:
+          break
+        page: list[tuple[str, Any, int, int]] = []
+        for kv in kvs:
+          key_str = kv.key.decode("utf-8")
+          try:
+            parsed = json_loads(kv.value.decode("utf-8"))
+          except (UnicodeDecodeError, JSONDecodeError, TypeError) as error:
+            if not ignore_invalid_json:
+              raise
+            logger.warning(f"Etcd 前缀扫描跳过非法 JSON key={key_str}: {error}")
+            continue
+          page.append((
+            key_str,
+            parsed,
+            int(getattr(kv, "lease", 0) or 0),
+            int(getattr(kv, "mod_revision", 0) or 0),
+          ))
+        if page:
+          yield page
+        if not bool(getattr(response, "more", False)):
+          break
+        cursor = kvs[-1].key + b"\x00"
+      return
+
+    # Test doubles implement `get_prefix(prefix)` returning `.kvs`.
+    response = await client.get_prefix(full_prefix)
+    items: list[tuple[str, Any, int, int]] = []
+    for kv in getattr(response, "kvs", None) or ():
+      key_str = kv.key.decode("utf-8")
+      raw_bytes = kv.value.decode("utf-8") if isinstance(kv.value, bytes) else str(kv.value)
+      try:
+        parsed = json_loads(raw_bytes)
+      except (UnicodeDecodeError, JSONDecodeError, TypeError) as error:
+        if not ignore_invalid_json:
+          raise
+        logger.warning(f"Etcd 前缀扫描跳过非法 JSON key={key_str}: {error}")
+        continue
+      items.append((
+        key_str,
+        parsed,
+        int(getattr(kv, "lease", 0) or 0),
+        int(getattr(kv, "mod_revision", 0) or 0),
+      ))
+    for offset in range(0, len(items), batch_limit):
+      yield items[offset:offset + batch_limit]
   finally:
     if should_close:
       await client.close()
+
+
+async def pull_from_etcd_by_prefix(
+  prefix: str,
+  client: aetcd.Client | None = None,
+  *,
+  page_size: int = 250,
+):
+  data = {}
+  async for page in iter_etcd_prefix_pages(
+    prefix,
+    client=client,
+    page_size=page_size,
+  ):
+    for key_str, json_value, _lease_id, _mod_rev in page:
+      data[key_str] = json_value
+  return data
 
 
 async def pull_from_etcd_by_key(
