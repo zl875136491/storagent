@@ -337,6 +337,7 @@ async def test_quota_aggregate_marks_failed_candidate_attempted_and_defers_rest(
       self.saved = True
 
   failed = Application(name="oldest", enabled=True, quota_usage_attempted_at=None, saved=False)
+  warnings: list[tuple] = []
 
   async def count_enabled():
     return 3
@@ -346,7 +347,7 @@ async def test_quota_aggregate_marks_failed_candidate_attempted_and_defers_rest(
     return [failed]
 
   async def fail_refresh(*_args, **_kwargs):
-    raise RuntimeError("minio unavailable")
+    raise RuntimeError("kunshan: timeout")
 
   monkeypatch.setattr(public_service.settings, "REGION", "authority")
   monkeypatch.setattr(public_service.settings, "SYNC_AUTHORITY_REGION", "authority")
@@ -354,6 +355,11 @@ async def test_quota_aggregate_marks_failed_candidate_attempted_and_defers_rest(
   monkeypatch.setattr(public_crud, "count_enabled_applications", count_enabled)
   monkeypatch.setattr(public_crud, "read_quota_refresh_candidates", read_candidates)
   monkeypatch.setattr(public_service, "refresh_application_quota_usage", fail_refresh)
+  monkeypatch.setattr(
+    public_service.logger,
+    "warning",
+    lambda *args: warnings.append(args),
+  )
 
   result = await public_service.refresh_application_quota_aggregates_once()
 
@@ -367,6 +373,7 @@ async def test_quota_aggregate_marks_failed_candidate_attempted_and_defers_rest(
   }
   assert failed.saved is True
   assert failed.quota_usage_attempted_at is not None
+  assert warnings and "kunshan: timeout" in str(warnings[-1])
 
 
 @pytest.mark.asyncio

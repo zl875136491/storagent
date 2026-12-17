@@ -1397,6 +1397,7 @@ async def _reconcile_state_locked(
   *,
   usage_loader: Callable[[], Awaitable[int]] | None = None,
   observed_usage: int | None = None,
+  skip_usage_refresh: bool = False,
 ) -> tuple[dict, list[dict]]:
   now = utc_now()
   current = _normalize_state(await _read_dict(_state_key(app_name), client))
@@ -1408,10 +1409,18 @@ async def _reconcile_state_locked(
   # upload IDs; that cleanup does not require a full bucket scan. Callers that
   # still provide a legacy usage loader may use it as a cleanup barrier, while
   # multipart/init passes no loader and therefore never scans MinIO here.
+  # Quota expansions pass skip_usage_refresh=True so they never trigger a live
+  # MinIO scan or prematurely mark logical_usage_initialized from cached data.
   must_refresh = (
-    not current["logical_usage_initialized"]
-    and not _usage_is_fresh(current, now)
-  ) or (bool(cleanup_now) and usage_loader is not None)
+    not skip_usage_refresh
+    and (
+      (
+        not current["logical_usage_initialized"]
+        and not _usage_is_fresh(current, now)
+      )
+      or (bool(cleanup_now) and usage_loader is not None)
+    )
+  )
   refreshed_usage = observed_usage
   if must_refresh and refreshed_usage is None:
     if usage_loader is None:
@@ -3000,12 +3009,14 @@ async def quota_update_guard(
   observed_usage_bytes: int | None = None,
   *,
   usage_loader: Callable[[], Awaitable[int]] | None = None,
+  skip_usage_refresh: bool = False,
+  fallback_usage_bytes: int = 0,
 ) -> AsyncIterator[tuple[int, int]]:
   """Serialize quota changes with admission and include all active reservations."""
   async with application_quota_lock(app_name) as client:
     token = _ACTIVE_QUOTA_CLIENT.set(client)
     try:
-      if observed_usage_bytes is None:
+      if observed_usage_bytes is None and not skip_usage_refresh:
         if usage_loader is None:
           raise CustomException(
             ErrorDesc.MINIO_ACCESS_FAILED,
@@ -3015,8 +3026,13 @@ async def quota_update_guard(
       state, _ = await _reconcile_state_locked(
         app_name,
         client,
-        observed_usage=max(int(observed_usage_bytes), 0),
+        observed_usage=(
+          max(int(observed_usage_bytes), 0)
+          if observed_usage_bytes is not None else None
+        ),
+        skip_usage_refresh=skip_usage_refresh,
       )
+      floor_usage = max(int(fallback_usage_bytes or 0), 0)
       compact_state, _ = await _read_admission_state(app_name, client)
       if compact_state is not None:
         # The compact counter includes both migrated legacy reservations and
@@ -3042,7 +3058,11 @@ async def quota_update_guard(
           },
         ) or compact_state
         yield (
-          max(int(compact_state.get("active_usage_bytes") or 0), 0),
+          max(
+            int(compact_state.get("active_usage_bytes") or 0),
+            int(compact_state.get("observed_usage_bytes") or 0),
+            floor_usage,
+          ),
           _admission_reservation_bytes(compact_state),
         )
         return
@@ -3055,6 +3075,9 @@ async def quota_update_guard(
       # Reconciliation is intentionally monotonic: a lagging regional scan may
       # report less data than Etcd has already confirmed. Admission must use the
       # reconciled state, not the stale loader value that initiated this refresh.
-      yield max(int(state.get("observed_usage_bytes") or 0), 0), active_reserved
+      yield (
+        max(int(state.get("observed_usage_bytes") or 0), floor_usage),
+        active_reserved,
+      )
     finally:
       _ACTIVE_QUOTA_CLIENT.reset(token)

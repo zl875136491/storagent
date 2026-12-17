@@ -677,6 +677,13 @@ async def _collect_application_quota_usage(
       None,
     ), failures
   usage = max(cached, observed, *(max(int(value), 0) for value in usages))
+  if failures:
+    # Do not advance quota_usage_updated_at on partial reads so callers never
+    # mistake an incomplete sample for a fresh full-cluster snapshot.
+    if usage > cached:
+      application.quota_usage_bytes = usage
+      await application.save()
+    return usage, getattr(application, "quota_usage_updated_at", None), failures
   updated_at = utc_now()
   application.quota_usage_bytes = usage
   application.quota_usage_updated_at = updated_at
@@ -789,9 +796,10 @@ async def refresh_application_quota_aggregates_once() -> dict[str, int | str]:
     except Exception as error:
       result["failed"] = int(result["failed"]) + 1
       logger.warning(
-        "应用配额聚合刷新失败 app=%s error=%s",
+        "应用配额聚合刷新失败 app=%s error=%s detail=%s",
         application.name,
         type(error).__name__,
+        str(error)[:500],
       )
     finally:
       # Record attempts independently from successful samples. Otherwise one
@@ -1037,6 +1045,46 @@ async def _restore_bucket_quotas(
   return rollback_errors
 
 
+async def _read_bucket_hard_quotas(
+  bucket_name: str,
+  server_names: list[str],
+) -> dict[str, int | None]:
+  if not server_names:
+    return {}
+  current_results = await asyncio.gather(*(
+    minio_op.get_bucket_hard_quota(
+      server_name,
+      bucket_name,
+      timeout=settings.MINIO_OPERATION_TIMEOUT_SECONDS,
+    )
+    for server_name in server_names
+  ))
+  read_failures = {
+    server_name: error
+    for server_name, (success, _current, error) in zip(
+      server_names,
+      current_results,
+    )
+    if not success
+  }
+  if read_failures:
+    detail = "; ".join(
+      f"{server_name}: {error}"
+      for server_name, error in read_failures.items()
+    )
+    raise CustomException(
+      ErrorDesc.MINIO_ACCESS_FAILED,
+      f"读取原配额失败: {detail}",
+    )
+  return {
+    server_name: current
+    for server_name, (_success, current, _error) in zip(
+      server_names,
+      current_results,
+    )
+  }
+
+
 async def update_application_quota(
   application_id: ObjectId,
   quota_bytes: int,
@@ -1050,157 +1098,171 @@ async def update_application_quota(
   application_name = application.name
 
   try:
-    async with sync_module.application_replication_lock(application_name):
+    for attempt in range(2):
+      # Perform authoritative snapshot reads and slow MinIO reads before
+      # acquiring Etcd distributed locks so cross-region latency cannot
+      # stall concurrent quota/replication operations or expire lock leases.
       authoritative = await _read_authoritative_application(application_name)
       enabled = bool(authoritative.get("enabled", False))
+      current_quota_bytes = max(int(authoritative.get("quota_bytes") or 0), 0)
+      is_expansion = current_quota_bytes > 0 and quota_bytes >= current_quota_bytes
 
-      async def load_current_usage() -> int:
-        nonlocal application
-        application = await public_crud.read_application_by_id(application_id)
-        if not application:
-          raise CustomException(ErrorDesc.RES_NOT_FOUND, "应用不存在")
-        return await refresh_application_quota_usage(
+      application = await public_crud.read_application_by_id(application_id)
+      if not application:
+        raise CustomException(ErrorDesc.RES_NOT_FOUND, "应用不存在")
+      cached_usage = max(int(getattr(application, "quota_usage_bytes", 0) or 0), 0)
+      usage_scanned = enabled and not is_expansion
+      if usage_scanned:
+        prepared_usage = await refresh_application_quota_usage(
           application,
-          force=enabled,
-          require_all=enabled,
+          force=True,
+          require_all=True,
+        )
+      else:
+        prepared_usage = cached_usage
+
+      if quota_bytes < prepared_usage:
+        raise CustomException(
+          ErrorDesc.INVALID_PARAMS,
+          f"配额不能低于当前使用量 {prepared_usage} 字节",
         )
 
-      async with upload_quota.quota_update_guard(
-        application_name,
-        usage_loader=load_current_usage,
-      ) as quota_state:
-        usage, active_reserved = quota_state
-        committed_and_reserved = usage + active_reserved
-        if quota_bytes < committed_and_reserved:
-          raise CustomException(
-            ErrorDesc.INVALID_PARAMS,
-            (
-              f"配额不能低于当前使用量与活动上传预留之和 "
-              f"{committed_and_reserved} 字节"
-            ),
-          )
+      server_names = (
+        sorted(set(await storage_crud.read_minio_server_names()))
+        if enabled else []
+      )
+      previous = await _read_bucket_hard_quotas(application_name, server_names)
 
-        server_names = (
+      retry_snapshot = False
+      async with sync_module.application_replication_lock(application_name):
+        locked_authoritative = await _read_authoritative_application(application_name)
+        locked_enabled = bool(locked_authoritative.get("enabled", False))
+        locked_quota_bytes = max(int(locked_authoritative.get("quota_bytes") or 0), 0)
+        locked_is_expansion = (
+          locked_quota_bytes > 0 and quota_bytes >= locked_quota_bytes
+        )
+        locked_server_names = (
           sorted(set(await storage_crud.read_minio_server_names()))
-          if enabled else []
+          if locked_enabled else []
         )
-        previous: dict[str, int | None] = {}
-        if server_names:
-          current_results = await asyncio.gather(*(
-            minio_op.get_bucket_hard_quota(
-              server_name,
-              application_name,
-              timeout=settings.MINIO_OPERATION_TIMEOUT_SECONDS,
-            )
-            for server_name in server_names
-          ))
-          read_failures = {
-            server_name: error
-            for server_name, (success, _current, error) in zip(
-              server_names,
-              current_results,
-            )
-            if not success
-          }
-          if read_failures:
-            detail = "; ".join(
-              f"{server_name}: {error}"
-              for server_name, error in read_failures.items()
-            )
-            raise CustomException(
-              ErrorDesc.MINIO_ACCESS_FAILED,
-              f"读取原配额失败: {detail}",
-            )
-          previous = {
-            server_name: current
-            for server_name, (_success, current, _error) in zip(
-              server_names,
-              current_results,
-            )
-          }
-
-        changed: dict[str, int | None] = {}
-        authoritative_committed = False
-        try:
-          for server_name in server_names:
-            if previous[server_name] == quota_bytes:
-              continue
-            changed[server_name] = previous[server_name]
-            success, error = await minio_op.set_bucket_hard_quota(
-              server_name,
-              application_name,
-              quota_bytes,
-              timeout=settings.MINIO_OPERATION_TIMEOUT_SECONDS,
-            )
-            if not success:
-              raise RuntimeError(f"{server_name}: {error}")
-
-          upload_quota.raise_if_quota_lock_lost()
-          await _write_authoritative_application_quota(
+        if (
+          locked_enabled != enabled
+          or locked_server_names != server_names
+          or (is_expansion and not locked_is_expansion)
+        ):
+          retry_snapshot = True
+        else:
+          async with upload_quota.quota_update_guard(
             application_name,
-            quota_bytes,
-          )
-          authoritative_committed = True
-          # Keep the compact request-time admission document in lockstep with
-          # the authoritative quota. The helper is a no-op before the
-          # authority worker has migrated this application.
-          await upload_quota.set_admission_quota(
-            application_name,
-            quota_bytes,
-          )
-          upload_quota.raise_if_quota_lock_lost()
-        except BaseException as error:
-          compensation_errors = []
-          if not authoritative_committed:
-            try:
-              rollback_errors = await _restore_bucket_quotas(application_name, changed)
-              if rollback_errors:
-                compensation_errors.append(f"MinIO 回滚失败: {rollback_errors}")
-            except BaseException as rollback_error:
-              compensation_errors.append(f"MinIO 回滚异常: {rollback_error}")
-
-          if authoritative_committed:
-            raise CustomException(
-              ErrorDesc.SYNC_FAILED,
-              "配额已写入跨节点权威配置，站点正在自动收敛，请稍后刷新确认",
-            ) from error
-
-          if isinstance(error, asyncio.CancelledError):
-            if compensation_errors:
+            observed_usage_bytes=prepared_usage if usage_scanned else None,
+            skip_usage_refresh=not usage_scanned,
+            fallback_usage_bytes=prepared_usage,
+          ) as quota_state:
+            usage, active_reserved = quota_state
+            committed_and_reserved = usage + active_reserved
+            if quota_bytes < committed_and_reserved:
               raise CustomException(
-                ErrorDesc.SYNC_FAILED,
-                "应用配额锁已失效且回滚不完整: " + "；".join(compensation_errors),
+                ErrorDesc.INVALID_PARAMS,
+                (
+                  f"配额不能低于当前使用量与活动上传预留之和 "
+                  f"{committed_and_reserved} 字节"
+                ),
+              )
+
+            changed: dict[str, int | None] = {}
+            authoritative_committed = False
+            try:
+              for server_name in server_names:
+                if previous[server_name] == quota_bytes:
+                  continue
+                changed[server_name] = previous[server_name]
+                success, error = await minio_op.set_bucket_hard_quota(
+                  server_name,
+                  application_name,
+                  quota_bytes,
+                  timeout=settings.MINIO_OPERATION_TIMEOUT_SECONDS,
+                )
+                if not success:
+                  raise RuntimeError(f"{server_name}: {error}")
+
+              upload_quota.raise_if_quota_lock_lost()
+              await _write_authoritative_application_quota(
+                application_name,
+                quota_bytes,
+              )
+              authoritative_committed = True
+              # Keep the compact request-time admission document in lockstep with
+              # the authoritative quota. The helper is a no-op before the
+              # authority worker has migrated this application.
+              await upload_quota.set_admission_quota(
+                application_name,
+                quota_bytes,
+              )
+              upload_quota.raise_if_quota_lock_lost()
+            except BaseException as error:
+              compensation_errors = []
+              if not authoritative_committed:
+                try:
+                  rollback_errors = await _restore_bucket_quotas(application_name, changed)
+                  if rollback_errors:
+                    compensation_errors.append(f"MinIO 回滚失败: {rollback_errors}")
+                except BaseException as rollback_error:
+                  compensation_errors.append(f"MinIO 回滚异常: {rollback_error}")
+
+              if authoritative_committed:
+                raise CustomException(
+                  ErrorDesc.SYNC_FAILED,
+                  "配额已写入跨节点权威配置，站点正在自动收敛，请稍后刷新确认",
+                ) from error
+
+              if isinstance(error, asyncio.CancelledError):
+                if compensation_errors:
+                  raise CustomException(
+                    ErrorDesc.SYNC_FAILED,
+                    "应用配额锁已失效且回滚不完整: " + "；".join(compensation_errors),
+                  ) from error
+                raise
+              detail = str(error)
+              if compensation_errors:
+                detail += "；" + "；".join(compensation_errors)
+              raise CustomException(
+                ErrorDesc.MINIO_ACCESS_FAILED,
+                f"应用配额更新失败: {detail}",
               ) from error
-            raise
-          detail = str(error)
-          if compensation_errors:
-            detail += "；" + "；".join(compensation_errors)
-          raise CustomException(
-            ErrorDesc.MINIO_ACCESS_FAILED,
-            f"应用配额更新失败: {detail}",
-          ) from error
 
-        try:
-          projected, _created = await sync_module.project_application_from_head(application_name)
-          application = projected
-        except Exception as error:
-          logger.warning(
-            f"应用配额本地投影延迟 app={application_name}: {error}"
-          )
-          application.quota_bytes = quota_bytes
+            try:
+              projected, _created = await sync_module.project_application_from_head(application_name)
+              application = projected
+            except Exception as error:
+              logger.warning(
+                f"应用配额本地投影延迟 app={application_name}: {error}"
+              )
+              application.quota_bytes = quota_bytes
 
-        from src.core import audit
-        audit.audit(
-          "application.quota.update",
-          actor=current_user.username,
-          resource=application_name,
-          detail={
-            "quota_bytes": quota_bytes,
-            "usage_bytes": usage,
-            "active_reserved_bytes": active_reserved,
-          },
-        )
-        return await _application_response(application)
+            application.quota_usage_bytes = max(
+              int(getattr(application, "quota_usage_bytes", 0) or 0),
+              int(usage),
+            )
+            from src.core import audit
+            audit.audit(
+              "application.quota.update",
+              actor=current_user.username,
+              resource=application_name,
+              detail={
+                "quota_bytes": quota_bytes,
+                "usage_bytes": usage,
+                "active_reserved_bytes": active_reserved,
+                "usage_scanned": usage_scanned,
+              },
+            )
+            return await _application_response(application, refresh_usage=False)
+
+      if retry_snapshot and attempt == 0:
+        continue
+      raise CustomException(
+        ErrorDesc.STATUS_ERR,
+        "应用状态或站点拓扑在配额更新期间发生变更，请重试",
+      )
   except sync_module.ReplicationLockBusyError as error:
     raise CustomException(ErrorDesc.STATUS_ERR, str(error))
 

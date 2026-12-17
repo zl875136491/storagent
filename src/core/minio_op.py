@@ -4,7 +4,10 @@ import re
 import shlex
 from time import monotonic, perf_counter
 from minio import Minio
+from minio.credentials import StaticProvider
+from minio.minioadmin import MinioAdmin
 from urllib3 import PoolManager, Timeout
+from urllib3 import exceptions as urllib3_exceptions
 from typing import Any, List
 
 from src.configs.consts import is_virtual_storage_bucket
@@ -333,29 +336,115 @@ async def get_bucket_hard_quota(
   return True, None, ""
 
 
+def _is_unset_timestamp(value: Any) -> bool:
+  if not value:
+    return True
+  text = str(value).strip()
+  return not text or text.startswith("0001-01-01")
+
+
+def _is_timeout_error(error: BaseException) -> bool:
+  if isinstance(error, (TimeoutError, urllib3_exceptions.TimeoutError)):
+    return True
+  if isinstance(error, urllib3_exceptions.MaxRetryError) and isinstance(
+    error.reason,
+    (TimeoutError, urllib3_exceptions.TimeoutError),
+  ):
+    return True
+  return "timed out" in str(error).lower()
+
+
+def parse_bucket_usage_bytes(
+  payload: dict[str, Any],
+  bucket_name: str,
+) -> tuple[bool, int, str]:
+  """Extract a bucket's cached total size (including noncurrent versions)."""
+  if not isinstance(payload, dict):
+    return False, 0, "MinIO 用量缓存格式不合法"
+
+  buckets_usage_info = payload.get("bucketsUsageInfo")
+  if isinstance(buckets_usage_info, dict) and bucket_name in buckets_usage_info:
+    entry = buckets_usage_info.get(bucket_name)
+    if isinstance(entry, dict) and "size" in entry:
+      parsed = _parse_mc_size_bytes(entry.get("size"))
+      if parsed is not None:
+        return True, parsed, ""
+
+  buckets_sizes = payload.get("bucketsSizes")
+  if isinstance(buckets_sizes, dict) and bucket_name in buckets_sizes:
+    parsed = _parse_mc_size_bytes(buckets_sizes.get(bucket_name))
+    if parsed is not None:
+      return True, parsed, ""
+
+  has_scan_data = (
+    not _is_unset_timestamp(payload.get("lastUpdate"))
+    or (isinstance(buckets_usage_info, dict) and bool(buckets_usage_info))
+    or (isinstance(buckets_sizes, dict) and bool(buckets_sizes))
+  )
+  if has_scan_data:
+    return True, 0, ""
+  return False, 0, "MinIO 用量缓存尚未生成"
+
+
+async def get_server_data_usage_info(
+  server_name: str,
+  *,
+  timeout: float = 20.0,
+) -> tuple[bool, dict[str, Any], str]:
+  """Read MinIO's cached /minio/admin/v3/datausageinfo snapshot with bounded timeout."""
+  from src.modules.storage import crud as storage_crud
+
+  server = await storage_crud.read_minio_server_by_region_name(server_name)
+  if server is None:
+    return False, {}, f"MinIO 站点不存在: {server_name}"
+
+  effective_timeout = max(float(timeout), 1.0)
+  connect_timeout = min(effective_timeout, 5.0)
+
+  def fetch() -> dict[str, Any]:
+    access_key, secret_key = storage_crud.plain_minio_credentials(server)
+    transport = PoolManager(
+      timeout=Timeout(connect=connect_timeout, read=effective_timeout),
+      retries=False,
+    )
+    try:
+      admin = MinioAdmin(
+        endpoint=f"{server.host}:{server.minio_port}",
+        credentials=StaticProvider(access_key, secret_key),
+        secure=False,
+        http_client=transport,
+      )
+      raw = admin.get_data_usage_info()
+      payload = json.loads(raw)
+      if not isinstance(payload, dict):
+        raise ValueError("MinIO 用量缓存响应不是 JSON 对象")
+      return payload
+    finally:
+      transport.clear()
+
+  try:
+    payload = await asyncio.to_thread(fetch)
+  except Exception as error:
+    if _is_timeout_error(error):
+      return False, {}, f"MinIO 用量统计超时（{effective_timeout:g} 秒）"
+    return False, {}, str(error) or "MinIO 用量统计失败"
+  return True, payload, ""
+
+
 async def get_bucket_usage_bytes(
   server_name: str,
   bucket_name: str,
   *,
   timeout: float = 20.0,
 ) -> tuple[bool, int, str]:
-  success, items, error, _ = await run_mc_json(
-    ["du", "--recursive", "--versions", f"{server_name}/{bucket_name}"],
+  """Read cached bucket usage bytes from MinIO datausageinfo instead of live mc du."""
+  success, payload, error = await get_server_data_usage_info(
+    server_name,
     timeout=timeout,
-    record=False,
   )
   if not success:
     return False, 0, error
-  sizes = [
-    parsed
-    for item in items
-    if (parsed := _parse_mc_size_bytes(item.get("size"))) is not None
-  ]
-  if not sizes:
-    return False, 0, "MinIO 用量命令未返回 size"
-  # mc du normally returns one summary line. max also tolerates clients that
-  # emit both intermediate and final summary records.
-  return True, max(sizes), ""
+  return parse_bucket_usage_bytes(payload, bucket_name)
 
 
 async def ensure_bucket_hard_quota(

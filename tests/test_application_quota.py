@@ -343,9 +343,18 @@ async def test_minio_quota_helpers_use_hard_quota_and_versioned_usage(monkeypatc
       return True, [{"status": "success"}], "", 1.0
     if args[:2] == ["quota", "info"]:
       return True, [{"status": "success", "quota": "100GiB"}], "", 1.0
-    return True, [{"status": "success", "size": 1234}], "", 1.0
+    raise AssertionError(f"unexpected mc command: {args}")
+
+  async def data_usage(server_name, *, timeout=20.0):
+    assert server_name == "beijing"
+    assert timeout == 20.0
+    return True, {
+      "lastUpdate": "2026-12-17T03:00:00Z",
+      "bucketsUsageInfo": {"app": {"size": 1234}},
+    }, ""
 
   monkeypatch.setattr(minio_op, "run_mc_json", run)
+  monkeypatch.setattr(minio_op, "get_server_data_usage_info", data_usage)
 
   success, error = await minio_op.set_bucket_hard_quota("beijing", "app", 2048)
   assert (success, error) == (True, "")
@@ -356,7 +365,94 @@ async def test_minio_quota_helpers_use_hard_quota_and_versioned_usage(monkeypatc
 
   success, usage, error = await minio_op.get_bucket_usage_bytes("beijing", "app")
   assert (success, usage, error) == (True, 1234, "")
-  assert calls[-1][0] == ["du", "--recursive", "--versions", "beijing/app"]
+  assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_get_bucket_usage_bytes_reads_datausageinfo_and_handles_fallbacks(monkeypatch):
+  from urllib3 import exceptions as urllib3_exceptions
+
+  assert minio_op.parse_bucket_usage_bytes(
+    {"bucketsUsageInfo": {"app": {"size": 0}}},
+    "app",
+  ) == (True, 0, "")
+  assert minio_op.parse_bucket_usage_bytes(
+    {"bucketsUsageInfo": {"app": {"size": None}}, "bucketsSizes": {"app": 456}},
+    "app",
+  ) == (True, 456, "")
+  assert minio_op.parse_bucket_usage_bytes(
+    {"lastUpdate": "2026-12-17T03:00:00Z", "bucketsUsageInfo": {}},
+    "empty-app",
+  ) == (True, 0, "")
+  ok, usage, err = minio_op.parse_bucket_usage_bytes(
+    {"lastUpdate": "0001-01-01T00:00:00Z", "bucketsUsageInfo": {}, "bucketsSizes": {}},
+    "app",
+  )
+  assert (ok, usage) == (False, 0)
+  assert "尚未生成" in err
+
+  cleared = []
+  captured = {}
+
+  class FakePool:
+    def __init__(self, *, timeout, retries):
+      captured["timeout"] = timeout
+      captured["retries"] = retries
+
+    def clear(self):
+      cleared.append(True)
+
+  class FakeAdmin:
+    def __init__(self, *, endpoint, credentials, secure, http_client):
+      captured["endpoint"] = endpoint
+      captured["secure"] = secure
+      captured["http_client"] = http_client
+      captured["access_key"] = credentials.retrieve().access_key
+
+    def get_data_usage_info(self):
+      return json.dumps({
+        "lastUpdate": "2026-12-17T03:00:00Z",
+        "bucketsUsageInfo": {"app": {"size": 789}},
+      })
+
+  async def read_server(name):
+    assert name == "kunshan"
+    return SimpleNamespace(
+      host="10.8.136.107",
+      minio_port=9000,
+      access_key="ak",
+      secret_key="sk",
+    )
+
+  monkeypatch.setattr("src.modules.storage.crud.read_minio_server_by_region_name", read_server)
+  monkeypatch.setattr(
+    "src.modules.storage.crud.plain_minio_credentials",
+    lambda s: (s.access_key, s.secret_key),
+  )
+  monkeypatch.setattr(minio_op, "PoolManager", FakePool)
+  monkeypatch.setattr(minio_op, "MinioAdmin", FakeAdmin)
+
+  assert await minio_op.get_bucket_usage_bytes("kunshan", "app", timeout=5.0) == (
+    True,
+    789,
+    "",
+  )
+  assert captured["endpoint"] == "10.8.136.107:9000"
+  assert captured["secure"] is False
+  assert captured["retries"] is False
+  assert captured["timeout"].connect_timeout == 5.0
+  assert captured["timeout"].read_timeout == 5.0
+  assert cleared == [True]
+
+  class TimeoutAdmin(FakeAdmin):
+    def get_data_usage_info(self):
+      raise urllib3_exceptions.ReadTimeoutError(None, "/minio/admin/v3/datausageinfo", "Read timed out")
+
+  monkeypatch.setattr(minio_op, "MinioAdmin", TimeoutAdmin)
+  ok, usage, err = await minio_op.get_bucket_usage_bytes("kunshan", "app", timeout=5.0)
+  assert (ok, usage) == (False, 0)
+  assert "超时（5 秒）" in err
+  assert len(cleared) == 2
 
 
 @pytest.mark.asyncio
@@ -454,7 +550,9 @@ async def test_application_usage_uses_largest_region_and_short_cache(monkeypatch
 
 @pytest.mark.asyncio
 async def test_application_usage_strict_mode_rejects_partial_read(monkeypatch):
-  app = _Application()
+  app = _Application(usage=20)
+  old_updated_at = utc_now() - timedelta(hours=2)
+  app.quota_usage_updated_at = old_updated_at
 
   async def observed(_app_name):
     return 0
@@ -463,9 +561,10 @@ async def test_application_usage_strict_mode_rejects_partial_read(monkeypatch):
     return ["beijing", "shenzhen"]
 
   async def usage(server, _bucket, *, timeout):
+    del timeout
     if server == "shenzhen":
       return False, 0, "timeout"
-    return True, 12, ""
+    return True, 100, ""
 
   monkeypatch.setattr(public_service.storage_crud, "read_minio_server_names", server_names)
   monkeypatch.setattr(public_service.minio_op, "get_bucket_usage_bytes", usage)
@@ -478,6 +577,8 @@ async def test_application_usage_strict_mode_rejects_partial_read(monkeypatch):
       require_all=True,
     )
   assert exc_info.value.code == ErrorDesc.MINIO_ACCESS_FAILED.code
+  assert app.quota_usage_bytes == 100
+  assert app.quota_usage_updated_at == old_updated_at
 
 
 @pytest.mark.asyncio
@@ -690,8 +791,15 @@ def _patch_quota_update_base(
     yield
 
   @asynccontextmanager
-  async def quota_guard(_name, observed_usage_bytes=None, *, usage_loader=None):
-    del observed_usage_bytes, usage_loader
+  async def quota_guard(
+    _name,
+    observed_usage_bytes=None,
+    *,
+    usage_loader=None,
+    skip_usage_refresh=False,
+    fallback_usage_bytes=0,
+  ):
+    del observed_usage_bytes, usage_loader, skip_usage_refresh, fallback_usage_bytes
     yield usage, active_reserved
 
   async def read_app(_application_id):
@@ -891,6 +999,12 @@ async def test_quota_update_includes_active_upload_reservations(monkeypatch):
     active_reserved=30,
   )
 
+  async def get_quota(_server, _bucket, *, timeout):
+    del timeout
+    return True, 100, ""
+
+  monkeypatch.setattr(public_service.minio_op, "get_bucket_hard_quota", get_quota)
+
   with pytest.raises(CustomException) as exc_info:
     await public_service.update_application_quota(
       "app-id",
@@ -968,6 +1082,229 @@ async def test_quota_update_uses_authoritative_enabled_state(monkeypatch):
   assert authoritative["provisioning_status"] == "ready"
   assert authoritative["author_username"] == "owner"
   assert authoritative["quota_bytes"] == 200
+
+
+@pytest.mark.asyncio
+async def test_quota_expansion_skips_minio_usage_scan_and_reads_outside_locks(monkeypatch):
+  app = _Application(enabled=True, quota_bytes=100, usage=25)
+  events = []
+  guard_kwargs = {}
+  authoritative = _patch_quota_update_base(monkeypatch, app, usage=25)
+
+  @asynccontextmanager
+  async def tracked_lock(_name):
+    events.append("rep_lock_enter")
+    yield
+    events.append("rep_lock_exit")
+
+  @asynccontextmanager
+  async def tracked_guard(
+    _name,
+    observed_usage_bytes=None,
+    *,
+    usage_loader=None,
+    skip_usage_refresh=False,
+    fallback_usage_bytes=0,
+  ):
+    guard_kwargs.update({
+      "observed_usage_bytes": observed_usage_bytes,
+      "usage_loader": usage_loader,
+      "skip_usage_refresh": skip_usage_refresh,
+      "fallback_usage_bytes": fallback_usage_bytes,
+    })
+    events.append("quota_lock_enter")
+    yield 25, 0
+    events.append("quota_lock_exit")
+
+  async def forbid_refresh(*_args, **_kwargs):
+    raise AssertionError("quota expansion must not scan MinIO usage")
+
+  async def get_quota(server, _bucket, *, timeout):
+    del timeout
+    events.append(f"get_quota:{server}")
+    return True, 100, ""
+
+  async def set_quota(server, _bucket, value, *, timeout):
+    del timeout
+    events.append(f"set_quota:{server}:{value}")
+    return True, ""
+
+  monkeypatch.setattr(public_service.sync_module, "application_replication_lock", tracked_lock)
+  monkeypatch.setattr(files_quota, "quota_update_guard", tracked_guard)
+  monkeypatch.setattr(public_service, "refresh_application_quota_usage", forbid_refresh)
+  monkeypatch.setattr(public_service.minio_op, "get_bucket_hard_quota", get_quota)
+  monkeypatch.setattr(public_service.minio_op, "set_bucket_hard_quota", set_quota)
+  monkeypatch.setattr("src.core.audit.audit", lambda *_args, **_kwargs: None)
+
+  result = await public_service.update_application_quota(
+    "app-id",
+    200,
+    SimpleNamespace(username="admin"),
+  )
+
+  assert result["quota_bytes"] == 200
+  assert authoritative["quota_bytes"] == 200
+  assert guard_kwargs == {
+    "observed_usage_bytes": None,
+    "usage_loader": None,
+    "skip_usage_refresh": True,
+    "fallback_usage_bytes": 25,
+  }
+  first_lock_idx = events.index("rep_lock_enter")
+  for server in ("beijing", "hangzhou", "shenzhen"):
+    assert events.index(f"get_quota:{server}") < first_lock_idx
+    assert events.index(f"set_quota:{server}:200") > first_lock_idx
+
+
+@pytest.mark.asyncio
+async def test_quota_shrink_reads_usage_and_hard_quota_outside_locks(monkeypatch):
+  app = _Application(enabled=True, quota_bytes=200, usage=10)
+  events = []
+  guard_kwargs = {}
+  _patch_quota_update_base(monkeypatch, app, usage=40)
+
+  @asynccontextmanager
+  async def tracked_lock(_name):
+    events.append("rep_lock_enter")
+    yield
+    events.append("rep_lock_exit")
+
+  @asynccontextmanager
+  async def tracked_guard(
+    _name,
+    observed_usage_bytes=None,
+    *,
+    usage_loader=None,
+    skip_usage_refresh=False,
+    fallback_usage_bytes=0,
+  ):
+    guard_kwargs.update({
+      "observed_usage_bytes": observed_usage_bytes,
+      "usage_loader": usage_loader,
+      "skip_usage_refresh": skip_usage_refresh,
+      "fallback_usage_bytes": fallback_usage_bytes,
+    })
+    events.append("quota_lock_enter")
+    yield observed_usage_bytes or 0, 0
+    events.append("quota_lock_exit")
+
+  async def refresh(_app, *, force=False, require_all=False):
+    assert (force, require_all) == (True, True)
+    events.append("refresh_usage")
+    return 40
+
+  async def get_quota(server, _bucket, *, timeout):
+    del timeout
+    events.append(f"get_quota:{server}")
+    return True, 200, ""
+
+  async def set_quota(server, _bucket, value, *, timeout):
+    del timeout
+    events.append(f"set_quota:{server}:{value}")
+    return True, ""
+
+  monkeypatch.setattr(public_service.sync_module, "application_replication_lock", tracked_lock)
+  monkeypatch.setattr(files_quota, "quota_update_guard", tracked_guard)
+  monkeypatch.setattr(public_service, "refresh_application_quota_usage", refresh)
+  monkeypatch.setattr(public_service.minio_op, "get_bucket_hard_quota", get_quota)
+  monkeypatch.setattr(public_service.minio_op, "set_bucket_hard_quota", set_quota)
+  monkeypatch.setattr("src.core.audit.audit", lambda *_args, **_kwargs: None)
+
+  result = await public_service.update_application_quota(
+    "app-id",
+    100,
+    SimpleNamespace(username="admin"),
+  )
+
+  assert result["quota_bytes"] == 100
+  assert result["quota_usage_bytes"] == 40
+  assert guard_kwargs == {
+    "observed_usage_bytes": 40,
+    "usage_loader": None,
+    "skip_usage_refresh": False,
+    "fallback_usage_bytes": 40,
+  }
+  first_lock_idx = events.index("rep_lock_enter")
+  assert events.index("refresh_usage") < first_lock_idx
+  for server in ("beijing", "hangzhou", "shenzhen"):
+    assert events.index(f"get_quota:{server}") < first_lock_idx
+    assert events.index(f"set_quota:{server}:100") > first_lock_idx
+
+
+@pytest.mark.asyncio
+async def test_quota_update_retries_when_direction_flips_before_lock(monkeypatch):
+  app = _Application(enabled=True, quota_bytes=100, usage=0)
+  authoritative = _patch_quota_update_base(monkeypatch, app, usage=50)
+  read_count = 0
+  refresh_calls = 0
+
+  async def flipping_authoritative(_app_name):
+    nonlocal read_count
+    read_count += 1
+    if read_count == 2:
+      # Another request raised quota to 300 right before we acquired the lock,
+      # turning our target=200 from expansion into shrink.
+      authoritative["quota_bytes"] = 300
+    return dict(authoritative)
+
+  async def refresh(_app, *, force=False, require_all=False):
+    nonlocal refresh_calls
+    refresh_calls += 1
+    assert (force, require_all) == (True, True)
+    return 50
+
+  async def get_quota(_server, _bucket, *, timeout):
+    del timeout
+    return True, authoritative["quota_bytes"], ""
+
+  async def set_quota(_server, _bucket, _value, *, timeout):
+    del timeout
+    return True, ""
+
+  monkeypatch.setattr(public_service, "_read_authoritative_application", flipping_authoritative)
+  monkeypatch.setattr(public_service, "refresh_application_quota_usage", refresh)
+  monkeypatch.setattr(public_service.minio_op, "get_bucket_hard_quota", get_quota)
+  monkeypatch.setattr(public_service.minio_op, "set_bucket_hard_quota", set_quota)
+  monkeypatch.setattr("src.core.audit.audit", lambda *_args, **_kwargs: None)
+
+  result = await public_service.update_application_quota(
+    "app-id",
+    200,
+    SimpleNamespace(username="admin"),
+  )
+
+  assert result["quota_bytes"] == 200
+  assert authoritative["quota_bytes"] == 200
+  assert refresh_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_quota_update_guard_skip_refresh_preserves_uninitialized_state(quota_etcd):
+  stale = (utc_now() - timedelta(hours=2)).isoformat()
+  await etcd_op.push_to_etcd(
+    "quota/apps/test-app",
+    {
+      "version": 1,
+      "observed_usage_bytes": 10,
+      "active_usage_bytes": 0,
+      "logical_usage_initialized": False,
+      "observed_usage_updated_at": stale,
+      "reservations": {},
+    },
+    client=_FakeEtcd(quota_etcd),
+  )
+
+  async with files_quota.quota_update_guard(
+    "test-app",
+    observed_usage_bytes=None,
+    skip_usage_refresh=True,
+    fallback_usage_bytes=25,
+  ) as (usage, active_reserved):
+    assert (usage, active_reserved) == (25, 0)
+
+  state = await _read_quota_key(quota_etcd, "quota/apps/test-app")
+  assert state["logical_usage_initialized"] is False
+  assert state["observed_usage_bytes"] == 10
 
 
 @pytest.mark.asyncio
