@@ -275,10 +275,10 @@ class Settings(BaseSettings):
   IGNORE_AUTH: bool = False
   USER_INFO_URL: str = "http://1.1.1.1:3000/api/v1/"
 
-  # OA IM 身份验证
-  SPRINGBOARD_URL: str = "http://tl.cooacloud.com/springboard_v3/"
-  SPRINGBOARD_APP: str = "storagent"
-  FRONT_URL: str = "http://stor.1oa.com.cn"
+  # OA IM / Springboard v1 消息发送（弃用 tl.cooacloud.com/springboard_v3）
+  SPRINGBOARD_API_BASE_URL: str = "https://one.1oa.com.cn/springboard/api/v1"
+  SPRINGBOARD_SAT_TOKEN: str = ""
+  FRONT_URL: str = "https://stor.1oa.com.cn"
   OA_AUTH_CODE_EXPIRE_MINUTES: int = 15
   OA_AUTH_SEND_RETRIES: int = 3
 

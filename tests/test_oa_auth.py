@@ -1,15 +1,15 @@
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
 import requests
-from contextlib import asynccontextmanager
 from pydantic import ValidationError
 
 from src.core import auth
+from src.core import sync as sync_module
 from src.core.exception import CustomException, ErrorDesc
 from src.modules.auth import oa, schema
 from src.modules.auth import service as auth_service
-from src.core import sync as sync_module
 
 
 def test_password_pair_normalizes_itcode_and_requires_confirmation():
@@ -29,28 +29,28 @@ def test_password_pair_normalizes_itcode_and_requires_confirmation():
 
 
 def test_login_link_url_encodes_values(monkeypatch):
-  monkeypatch.setattr(oa.settings, "FRONT_URL", "http://stor.1oa.com.cn/")
+  monkeypatch.setattr(oa.settings, "FRONT_URL", "https://stor.1oa.com.cn/")
   link = oa.build_login_link("user.name", "a+b/c=")
   assert link == (
-    "http://stor.1oa.com.cn/login_by_code?"
+    "https://stor.1oa.com.cn/login_by_code?"
     "username=user.name&code=a%2Bb%2Fc%3D"
   )
 
 
 @pytest.mark.asyncio
-async def test_agenda_message_posts_generic_payload_for_arbitrary_user_id(monkeypatch):
+async def test_agenda_message_posts_v1_gquan_json_with_bearer_token(monkeypatch):
   captured = {}
 
   def post(**kwargs):
     captured.update(kwargs)
-    return SimpleNamespace(status_code=200)
+    return SimpleNamespace(status_code=200, json=lambda: {"data": {"status": "ok"}})
 
-  monkeypatch.setattr(oa.settings, "SPRINGBOARD_URL", "http://oa.example.test/")
-  monkeypatch.setattr(oa.settings, "SPRINGBOARD_APP", " storagent ")
+  monkeypatch.setattr(oa.settings, "SPRINGBOARD_API_BASE_URL", "https://one.example.test/springboard/api/v1/")
+  monkeypatch.setattr(oa.settings, "SPRINGBOARD_SAT_TOKEN", "sat_test_token")
   monkeypatch.setattr(oa.requests, "post", post)
 
   result = await oa.send_agenda_message(
-    "employee-0042",
+    "Employee-0042",
     "Storage request approved",
     "Your storage request is ready.",
     "https://stor.example.test/applications/request-42",
@@ -59,29 +59,36 @@ async def test_agenda_message_posts_generic_payload_for_arbitrary_user_id(monkey
 
   assert result == oa.OADeliveryResult("sent")
   assert captured == {
-    "url": "http://oa.example.test/send_gquan_msg/storagent",
-    "data": {
-      "msg_type": "AGENDA",
-      "to_itcode": "employee-0042",
+    "url": "https://one.example.test/springboard/api/v1/integrations/gquan/app",
+    "headers": {
+      "Authorization": "Bearer sat_test_token",
+      "Content-Type": "application/json",
+    },
+    "json": {
+      "to": ["employee-0042"],
       "title": "Storage request approved",
       "desc": "Your storage request is ready.",
-      "content_or_url": "https://stor.example.test/applications/request-42",
+      "url": "https://stor.example.test/applications/request-42",
+      "msg_type": "AGENDA",
     },
     "timeout": 10,
   }
+  assert "content" not in captured["json"]
+  assert "content_or_url" not in captured["json"]
 
 
 @pytest.mark.asyncio
-async def test_agenda_message_honors_explicit_retry_count(monkeypatch):
+async def test_agenda_message_retries_on_5xx_and_honors_retry_count(monkeypatch):
   responses = iter((503, 200))
   sleeps = []
 
   def post(**_kwargs):
-    return SimpleNamespace(status_code=next(responses))
+    return SimpleNamespace(status_code=next(responses), json=lambda: {"data": {"status": "ok"}})
 
   async def sleep(delay):
     sleeps.append(delay)
 
+  monkeypatch.setattr(oa.settings, "SPRINGBOARD_SAT_TOKEN", "sat_test_token")
   monkeypatch.setattr(oa.requests, "post", post)
   monkeypatch.setattr(oa.asyncio, "sleep", sleep)
 
@@ -98,34 +105,74 @@ async def test_agenda_message_honors_explicit_retry_count(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_oa_auth_message_retains_login_link_payload(monkeypatch):
+@pytest.mark.parametrize("status_code", [400, 401, 403, 422, 429])
+async def test_agenda_message_does_not_retry_on_4xx_or_429(monkeypatch, status_code):
+  calls = 0
+
+  def post(**_kwargs):
+    nonlocal calls
+    calls += 1
+    return SimpleNamespace(
+      status_code=status_code,
+      json=lambda: {"error": {"code": "rejected", "message": "stop"}},
+    )
+
+  monkeypatch.setattr(oa.settings, "SPRINGBOARD_SAT_TOKEN", "sat_test_token")
+  monkeypatch.setattr(oa.requests, "post", post)
+
+  result = await oa.send_agenda_message(
+    "approver-id",
+    "Approval needed",
+    "Please review this request.",
+    "https://stor.example.test/applications/request-43",
+    retries=3,
+  )
+
+  assert calls == 1
+  assert result.status == "failed"
+  assert result.accepted is False
+  assert f"HTTP {status_code}" in result.detail
+
+
+@pytest.mark.asyncio
+async def test_oa_auth_message_sends_login_link_via_v1_gquan_api(monkeypatch):
   captured = {}
 
   def post(**kwargs):
     captured.update(kwargs)
-    return SimpleNamespace(status_code=200)
+    return SimpleNamespace(status_code=200, json=lambda: {"data": {"status": "ok"}})
 
-  monkeypatch.setattr(oa.settings, "FRONT_URL", "http://stor.example.test/")
+  monkeypatch.setattr(oa.settings, "SPRINGBOARD_API_BASE_URL", "https://one.example.test/springboard/api/v1")
+  monkeypatch.setattr(oa.settings, "SPRINGBOARD_SAT_TOKEN", "sat_test_token")
+  monkeypatch.setattr(oa.settings, "FRONT_URL", "https://stor.example.test/")
   monkeypatch.setattr(oa.settings, "OA_AUTH_SEND_RETRIES", 1)
   monkeypatch.setattr(oa.requests, "post", post)
 
   result = await oa.send_oa_auth_message(
-    "user.name",
+    "User.Name",
     "Sign in",
     "Use this one-time link.",
     "a+b/c=",
   )
 
   assert result.status == "sent"
-  assert captured["data"] == {
-    "msg_type": "AGENDA",
-    "to_itcode": "user.name",
-    "title": "Sign in",
-    "desc": "Use this one-time link.",
-    "content_or_url": (
-      "http://stor.example.test/login_by_code?"
-      "username=user.name&code=a%2Bb%2Fc%3D"
-    ),
+  assert captured == {
+    "url": "https://one.example.test/springboard/api/v1/integrations/gquan/app",
+    "headers": {
+      "Authorization": "Bearer sat_test_token",
+      "Content-Type": "application/json",
+    },
+    "json": {
+      "to": ["user.name"],
+      "title": "Sign in",
+      "desc": "Use this one-time link.",
+      "url": (
+        "https://stor.example.test/login_by_code?"
+        "username=User.Name&code=a%2Bb%2Fc%3D"
+      ),
+      "msg_type": "AGENDA",
+    },
+    "timeout": 10,
   }
 
 
@@ -134,11 +181,64 @@ async def test_oa_delivery_timeout_keeps_link_valid(monkeypatch):
   def timeout(*_args, **_kwargs):
     raise requests.Timeout("response lost")
 
+  monkeypatch.setattr(oa.settings, "SPRINGBOARD_SAT_TOKEN", "sat_test_token")
   monkeypatch.setattr(oa, "_send_once", timeout)
   monkeypatch.setattr(oa.settings, "OA_AUTH_SEND_RETRIES", 1)
   result = await oa.send_oa_auth_message("zhangle", "title", "content", "code")
   assert result.status == "unknown"
   assert result.accepted is True
+
+
+@pytest.mark.asyncio
+async def test_send_mail_message_posts_v1_mail_json_and_no_429_retry(monkeypatch):
+  captured = {}
+  calls = 0
+
+  def post(**kwargs):
+    nonlocal calls
+    calls += 1
+    captured.update(kwargs)
+    return SimpleNamespace(status_code=200, json=lambda: {"data": {"status": "ok"}})
+
+  monkeypatch.setattr(oa.settings, "SPRINGBOARD_API_BASE_URL", "https://one.example.test/springboard/api/v1")
+  monkeypatch.setattr(oa.settings, "SPRINGBOARD_SAT_TOKEN", "sat_test_token")
+  monkeypatch.setattr(oa.requests, "post", post)
+
+  result = await oa.send_mail_message(
+    ["Zhang.San@sugon.com"],
+    subject="审批提醒",
+    html_content="<p>请登录系统处理。</p>",
+    files=[{"name": "notice.txt", "data": "SGVsbG8="}],
+    retries=3,
+  )
+
+  assert result == oa.OADeliveryResult("sent")
+  assert calls == 1
+  assert captured == {
+    "url": "https://one.example.test/springboard/api/v1/integrations/mail/app",
+    "headers": {
+      "Authorization": "Bearer sat_test_token",
+      "Content-Type": "application/json",
+    },
+    "json": {
+      "to": ["zhang.san@sugon.com"],
+      "subject": "审批提醒",
+      "html_content": "<p>请登录系统处理。</p>",
+      "files": [{"name": "notice.txt", "data": "SGVsbG8="}],
+    },
+    "timeout": 10,
+  }
+
+  def rate_limited(**_kwargs):
+    nonlocal calls
+    calls += 1
+    return SimpleNamespace(status_code=429, json=lambda: {"code": "quota_exceeded"})
+
+  calls = 0
+  monkeypatch.setattr(oa.requests, "post", rate_limited)
+  rl_result = await oa.send_mail_message("zhang.san@sugon.com", content="hi", retries=3)
+  assert calls == 1
+  assert rl_result.status == "failed"
 
 
 @pytest.mark.asyncio
