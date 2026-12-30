@@ -84,11 +84,15 @@ def _client_secret_query(account: VirtualAccount) -> dict:
   }
 
 
-async def client_secret_delivery_state(item: VirtualAccountApplication) -> str:
+async def client_secret_delivery_state(
+  item: VirtualAccountApplication,
+  account: VirtualAccount | None = None,
+) -> str:
   """只描述账号管理密钥的交付窗口。租户 API 密钥记录不算。"""
   if item.init_status != "active" or not item.account_id:
     return "missing"
-  account = await VirtualAccount.find_one(VirtualAccount.account_id == item.account_id)
+  if account is None:
+    account = await VirtualAccount.find_one(VirtualAccount.account_id == item.account_id)
   if account is None:
     return "missing"
   delivery = await KeyDelivery.find_one(_client_secret_query(account))
@@ -101,7 +105,18 @@ async def client_secret_delivery_state(item: VirtualAccountApplication) -> str:
 
 async def application_state(item: VirtualAccountApplication) -> dict:
   view = application_view(item)
-  view["client_secret_delivery"] = await client_secret_delivery_state(item)
+  account: VirtualAccount | None = None
+  if item.init_status == "active" and item.account_id:
+    account = await VirtualAccount.find_one(VirtualAccount.account_id == item.account_id)
+  view["client_secret_delivery"] = await client_secret_delivery_state(item, account=account)
+  if account is not None:
+    view["current_quota_bytes"] = account.quota_bytes_total
+    view["current_quota_objects"] = account.quota_objects_total
+    view["quota_bytes_allocated"] = account.quota_bytes_allocated
+    view["quota_objects_allocated"] = account.quota_objects_allocated
+    view["occupied_bytes"] = account.quota_bytes_used + account.quota_bytes_reserved + account.quota_bytes_trashed
+    view["occupied_objects"] = account.quota_objects_used + account.quota_objects_reserved + account.quota_objects_trashed
+    view["account_revision"] = account.revision
   for secret_field in ("encrypted_key", "management_credential_hash", "management_credential_hint", "client_secret", "subject_hash"):
     view.pop(secret_field, None)
   return view

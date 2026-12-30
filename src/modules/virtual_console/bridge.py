@@ -394,3 +394,18 @@ async def link_application(account_id: str, body: dict, user: User = Depends(get
     user=user,
     body={"application_id": application_id},
   )
+
+
+@router.patch("/virtual-accounts/{account_id}/quota")
+async def adjust_virtual_account_quota(account_id: str, body: dict, user: User = Depends(get_current_user)):
+  if not await user_is_admin(user):
+    return JSONResponse(status_code=403, content={"error_code": "CONSOLE_FORBIDDEN", "message": "只有管理员可以调整虚拟账号配额"})
+  payload = body or {}
+  return await _call(
+    "PATCH",
+    f"/internal/console/accounts/{quote(account_id)}/quota",
+    admin=True,
+    user=user,
+    body=payload,
+    extra_headers=_revision_match(payload),
+  )

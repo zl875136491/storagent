@@ -588,6 +588,29 @@ async def console_link_application(account_id: str, request: Request, x_console_
   )
 
 
+@router.patch("/internal/console/accounts/{account_id}/quota")
+async def console_patch_account_quota(
+  account_id: str,
+  request: Request,
+  x_console_token: str | None = Header(default=None, alias="X-Console-Token"),
+  x_console_user_id: str | None = Header(default=None, alias="X-Console-User-Id"),
+  x_console_username: str | None = Header(default=None, alias="X-Console-Username"),
+  x_console_admin: str | None = Header(default=None, alias="X-Console-Admin"),
+  if_match: str | None = Header(default=None, alias="If-Match"),
+):
+  from src.virtual_storage.services.console_access import console_adjust_account_quota
+  user_id, is_admin = _console_actor(x_console_token, x_console_user_id, x_console_admin)
+  actor_id = (x_console_username or "").strip() or user_id
+  body = await request.json()
+  return await console_adjust_account_quota(
+    actor_is_admin=is_admin,
+    actor_id=actor_id,
+    account_id=account_id,
+    if_match=if_match,
+    body=body,
+  )
+
+
 @router.get("/internal/console/accounts/{account_id}/tenants")
 async def console_list_tenants(account_id: str, x_console_token: str | None = Header(default=None, alias="X-Console-Token"), x_console_user_id: str | None = Header(default=None, alias="X-Console-User-Id"), x_console_admin: str | None = Header(default=None, alias="X-Console-Admin")):
   from src.virtual_storage.services.console_access import console_tenants

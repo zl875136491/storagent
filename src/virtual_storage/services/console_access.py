@@ -7,7 +7,7 @@ import hmac
 from src.virtual_storage.core.exception import ConsoleForbiddenError, InvalidCredentialError
 from src.virtual_storage.core.security import subject_hash
 from src.virtual_storage.models.documents import VirtualAccount, VirtualAccountGrant
-from src.virtual_storage.services.accounts import account_view
+from src.virtual_storage.services.accounts import account_view, adjust_account_quota
 from src.virtual_storage.services.lifecycle import (
   cancel_retire,
   freeze_tenant,
@@ -140,7 +140,33 @@ async def application_links() -> list[dict]:
 def _view(account: VirtualAccount) -> dict:
   body = account_view(account)
   body["occupied_bytes"] = account.quota_bytes_used + account.quota_bytes_reserved + account.quota_bytes_trashed
+  body["occupied_objects"] = account.quota_objects_used + account.quota_objects_reserved + account.quota_objects_trashed
   return body
+
+
+async def console_adjust_account_quota(
+  *,
+  actor_is_admin: bool,
+  actor_id: str,
+  account_id: str,
+  if_match: str | None,
+  body: dict,
+) -> dict:
+  if not actor_is_admin:
+    raise ConsoleForbiddenError("只有管理员可以调整虚拟账号配额")
+  payload = body or {}
+  match_value = "" if if_match is None else str(if_match).strip()
+  if match_value == "" and "revision" in payload and payload.get("revision") is not None:
+    match_value = str(payload.get("revision"))
+  updated = await adjust_account_quota(
+    account_id=account_id,
+    if_match=match_value,
+    quota_bytes=payload.get("quota_bytes"),
+    quota_objects=payload.get("quota_objects"),
+    actor_id=actor_id,
+    reason=str(payload.get("reason") or ""),
+  )
+  return _view(updated)
 
 
 async def session_overview(user_id: str, is_admin: bool) -> dict:

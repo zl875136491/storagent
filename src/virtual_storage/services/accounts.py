@@ -3,9 +3,16 @@ from __future__ import annotations
 
 from src.core.crypto import encrypt_secret
 from src.virtual_storage.core.database import transaction
-from src.virtual_storage.core.exception import AccountDisabledError, AccountNotFoundError, InvalidCredentialError
+from src.virtual_storage.core.exception import (
+  AccountDisabledError,
+  AccountNotFoundError,
+  InvalidCredentialError,
+  PreconditionError,
+  QuotaExceededError,
+  VirtualStorageError,
+)
 from src.virtual_storage.core.security import hash_management_credential, hint, verify_management_credential
-from src.virtual_storage.models.documents import BucketPool, VirtualAccount
+from src.virtual_storage.models.documents import BucketPool, VirtualAccount, VirtualAccountApplication
 from src.virtual_storage.services.support import new_id, stamp, write_audit
 from src.virtual_storage.settings import get_settings
 
@@ -123,3 +130,116 @@ async def find_account(name: str) -> VirtualAccount:
 
 async def get_account(app_name: str) -> VirtualAccount:
   return await find_account(app_name)
+
+
+def _parse_non_negative_int(value, label: str) -> int:
+  if value is None or isinstance(value, bool):
+    raise VirtualStorageError(f"{label}必须为非负整数", "INVALID_QUOTA", 400)
+  if isinstance(value, int):
+    parsed = value
+  elif isinstance(value, str) and value.strip().isdigit():
+    parsed = int(value.strip())
+  else:
+    raise VirtualStorageError(f"{label}必须为非负整数", "INVALID_QUOTA", 400)
+  if parsed < 0:
+    raise VirtualStorageError(f"{label}不能为负数", "INVALID_QUOTA", 400)
+  return parsed
+
+
+async def adjust_account_quota(
+  *,
+  account_id: str,
+  if_match: str | None,
+  quota_bytes,
+  quota_objects,
+  actor_id: str = "admin",
+  reason: str = "",
+) -> VirtualAccount:
+  target_bytes = _parse_non_negative_int(quota_bytes, "空间配额")
+  target_objects = _parse_non_negative_int(quota_objects, "对象配额")
+  account = await VirtualAccount.find_one(VirtualAccount.account_id == account_id)
+  if account is None:
+    raise AccountNotFoundError(account_id)
+  normalized_match = "" if if_match is None else str(if_match).strip()
+  if normalized_match == "" or normalized_match != str(account.revision):
+    raise PreconditionError("虚拟账号版本已变化")
+  occupied_bytes = account.quota_bytes_used + account.quota_bytes_reserved + account.quota_bytes_trashed
+  occupied_objects = account.quota_objects_used + account.quota_objects_reserved + account.quota_objects_trashed
+  min_bytes = max(account.quota_bytes_allocated, occupied_bytes)
+  min_objects = max(account.quota_objects_allocated, occupied_objects)
+  if target_bytes < min_bytes:
+    raise QuotaExceededError("新空间配额不能低于当前已分配或已占用额度")
+  if target_objects < min_objects:
+    raise QuotaExceededError("新对象配额不能低于当前已分配或已占用额度")
+
+  now = stamp()
+  before_bytes = account.quota_bytes_total
+  before_objects = account.quota_objects_total
+  expected_revision = account.revision
+  clean_reason = (reason or "").strip()
+
+  async with transaction() as session:
+    result = await VirtualAccount.get_motor_collection().update_one(
+      {
+        "account_id": account.account_id,
+        "revision": expected_revision,
+        "quota_bytes_allocated": {"$lte": target_bytes},
+        "quota_objects_allocated": {"$lte": target_objects},
+        "$expr": {
+          "$and": [
+            {"$lte": [{"$add": ["$quota_bytes_used", "$quota_bytes_reserved", "$quota_bytes_trashed"]}, target_bytes]},
+            {"$lte": [{"$add": ["$quota_objects_used", "$quota_objects_reserved", "$quota_objects_trashed"]}, target_objects]},
+          ]
+        },
+      },
+      {
+        "$set": {
+          "quota_bytes_total": target_bytes,
+          "quota_objects_total": target_objects,
+          "updated_at": now,
+        },
+        "$inc": {"revision": 1},
+      },
+      session=session,
+    )
+    if result.modified_count != 1:
+      latest = await VirtualAccount.find_one(VirtualAccount.account_id == account.account_id)
+      if latest is None:
+        raise AccountNotFoundError(account_id)
+      if latest.revision != expected_revision:
+        raise PreconditionError("虚拟账号版本已变化")
+      raise QuotaExceededError("新配额不能低于当前已分配或已占用额度")
+
+    await VirtualAccountApplication.get_motor_collection().update_many(
+      {"account_id": account.account_id, "status": "approved"},
+      {
+        "$set": {
+          "approved_quota_bytes": target_bytes,
+          "approved_quota_objects": target_objects,
+          "updated_at": now,
+        },
+        "$inc": {"revision": 1},
+      },
+      session=session,
+    )
+    await write_audit(
+      account_id=account.account_id,
+      tenant_id="",
+      actor_type="console",
+      actor_id=(actor_id or "admin").strip(),
+      action="account.quota.adjust",
+      resource_id=account.account_id,
+      detail={
+        "quota_bytes_total_before": before_bytes,
+        "quota_bytes_total_after": target_bytes,
+        "quota_objects_total_before": before_objects,
+        "quota_objects_total_after": target_objects,
+        "reason": clean_reason,
+      },
+      session=session,
+    )
+
+  refreshed = await VirtualAccount.find_one(VirtualAccount.account_id == account.account_id)
+  if refreshed is None:
+    raise AccountNotFoundError(account_id)
+  return refreshed
